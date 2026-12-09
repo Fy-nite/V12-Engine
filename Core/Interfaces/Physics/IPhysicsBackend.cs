@@ -70,5 +70,42 @@ namespace V12.Core.Interfaces.Physics
         /// </summary>
         Vector3 MoveKinematic(IPhysicsBody body, Vector3 delta, float deltaTime)
             => MoveKinematic(body, delta);
+
+        /// <summary>
+        /// Joint two bodies with a ball socket whose anchor points are pulled
+        /// together by a spring, with a hard cap on the force it may apply.
+        /// <para>
+        /// This is the primitive behind physical gripping: put one body at the
+        /// held point (a kinematic anchor) and constrain the player to it, and
+        /// the solver drags the player toward the hold. The cap is what stops a
+        /// yank from launching anyone, and saturation is the natural signal for
+        /// "let go" (see <c>PlayerAnchorComponent</c>).
+        /// </para>
+        /// <para>
+        /// Offsets are in each body's local space. A backend without joints
+        /// returns null so callers can fall back to forces.
+        /// </para>
+        /// </summary>
+        IPhysicsConstraint? CreateBallSocketServo(
+            IPhysicsBody bodyA, Vector3 localOffsetA,
+            IPhysicsBody bodyB, Vector3 localOffsetB,
+            float frequency, float dampingRatio, float maximumForce)
+            => null;
+
+        /// <summary>
+        /// Move the anchor offsets of a servo created by
+        /// <see cref="CreateBallSocketServo"/>. Call it every tick while a grab
+        /// is held: updating the player-side offset from the tracked hand is
+        /// what turns arm movement into a pull on the body.
+        /// </summary>
+        void UpdateBallSocketServo(IPhysicsConstraint constraint,
+            Vector3 localOffsetA, Vector3 localOffsetB)
+        {
+        }
+
+        /// <summary>Remove a constraint created by this backend. Safe to call twice.</summary>
+        void RemoveConstraint(IPhysicsConstraint constraint)
+        {
+        }
     }
 }
