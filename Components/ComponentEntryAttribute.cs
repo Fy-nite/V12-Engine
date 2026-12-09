@@ -27,6 +27,14 @@ namespace V12.Components
         /// component (the add menu blocks a second one).</summary>
         public bool SingleInstance { get; set; } = true;
 
+        /// <summary>
+        /// Components in the same non-empty group cannot share an element. Use it
+        /// for roles where exactly one implementation may exist, for example
+        /// <c>PlayerMotion</c>, <c>CameraMode</c> or <c>Environment</c>. Unlike
+        /// <see cref="SingleInstance"/> this works across different types.
+        /// </summary>
+        public string? ExclusiveGroup { get; set; }
+
         /// <summary>Order within the category; lower sorts first.</summary>
         public int SortOrder { get; set; }
 

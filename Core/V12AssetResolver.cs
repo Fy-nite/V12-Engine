@@ -12,6 +12,15 @@ namespace V12.Core
         private readonly ConcurrentDictionary<string, IReadOnlyList<V12.Components.Renderables.ModelMaterial>> _modelMaterials
             = new(StringComparer.OrdinalIgnoreCase);
 
+        public V12AssetResolver()
+        {
+            // Reserved per-user cache mount for extracted model textures. Write
+            // it directly so it never becomes the default mount: a bare
+            // v12:// path still resolves against game content.
+            _mounts[V12.Components.Renderables.ModelLoader.TextureCacheMount] =
+                V12.Components.Renderables.ModelLoader.TextureCacheRoot;
+        }
+
         public IEnumerable<string> GetMountPaths() => _mounts.Values;
 
         /// <summary>

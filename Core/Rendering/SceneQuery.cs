@@ -76,7 +76,7 @@ namespace V12.Core.Rendering
             IWorldElement? best = null;
             Vector3 bestPoint = default;
 
-            foreach (var (element, renderable, itemWorldId, itemLayerMask, itemViewId) in root.GetAllRenderablesWithWorld())
+            foreach (var (element, renderable, itemWorldId, itemLayerMask, itemViewId) in root.GetAllRenderablesWithWorld(includeLoaded: true))
             {
                 if (worldId != Guid.Empty && itemWorldId != worldId) continue;
                 if ((layerMask & itemLayerMask) == 0) continue;

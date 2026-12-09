@@ -3,14 +3,17 @@ using V12.Core.Rendering;
 namespace V12.Core.Interfaces
 {
     /// <summary>
-    /// A UI renderer backend. Unlike <see cref="IRenderer"/> (which receives meshes via
-    /// <c>RenderPacket</c>), V12 <b>hands</b> the UI over: it captures the current UI tree —
-    /// screen-space <c>CanvasComponent</c> subtrees and their widget components — into a
-    /// <see cref="UIFrame"/> and calls <see cref="ApplyUI"/>. The backend reconciles its own
-    /// retained UI (by element id) rather than walking the world tree itself.
+    /// A UI renderer backend used by hosts that keep the captured-UI path. V12
+    /// captures the current UI tree — screen-space <c>CanvasComponent</c> subtrees
+    /// and their widget components — into a <see cref="UIFrame"/>; the host asks
+    /// for one with <c>GameRoot.CaptureUI()</c> and calls <see cref="ApplyUI"/>.
+    /// The backend reconciles its own retained UI (by element id) rather than
+    /// walking the world tree itself.
     ///
-    /// Register an implementation under the name <c>"IUIRenderer"</c> before
-    /// <c>GameRoot.Initialize()</c> (mirroring <c>"IRenderer"</c>).
+    /// This is no longer wired into <c>GameRoot.V12Tick</c>: a frame pipeline
+    /// (<see cref="V12.Core.Rendering.IRenderFramePipeline"/>) owns the capture
+    /// and hand-off. New backends consume UI as ordinary draw items in a
+    /// <c>RenderFrame</c> and do not implement this.
     /// </summary>
     public interface IUIRenderer
     {
@@ -21,7 +24,7 @@ namespace V12.Core.Interfaces
         /// </summary>
         void ApplyUI(UIFrame frame);
 
-        /// <summary>Per-frame tick, mirroring <see cref="IRenderer.step"/>.</summary>
+        /// <summary>Per-frame tick for the host's own UI loop.</summary>
         void step();
     }
 }

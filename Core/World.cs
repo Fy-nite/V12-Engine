@@ -30,6 +30,16 @@ namespace V12.Core
         /// <summary>How many times this world's bubble has been re-centred.</summary>
         public int OriginRebaseCount { get; private set; }
 
+        /// <summary>
+        /// Restore a saved bubble origin. Used by world snapshots; unlike
+        /// <see cref="RebaseOrigin"/>, this does not move the existing tree.
+        /// </summary>
+        public void RestoreOrigin(WorldOffset origin, int rebaseCount = 0)
+        {
+            Origin = origin;
+            OriginRebaseCount = Math.Max(0, rebaseCount);
+        }
+
         /// <summary>Raised after a re-centre, with the local delta that was
         /// subtracted from every root transform.</summary>
         public event Action<World, Vector3>? OriginRebased;
@@ -53,6 +63,36 @@ namespace V12.Core
 
         /// <summary>Global lock for all world and element tree mutations.</summary>
         public ReaderWriterLockSlim Lock { get; } = new(LockRecursionPolicy.SupportsRecursion);
+
+        private readonly List<Action> _afterUpdate = new();
+
+        /// <summary>
+        /// Queue a hierarchy mutation that must run after <see cref="Update"/>
+        /// releases its read lock. Socket auto-insert uses this because
+        /// reparenting needs the write lock.
+        /// </summary>
+        public void EnqueueAfterUpdate(Action action)
+        {
+            if (action == null) return;
+            lock (_afterUpdate) _afterUpdate.Add(action);
+        }
+
+        private void DrainAfterUpdate()
+        {
+            Action[] actions;
+            lock (_afterUpdate)
+            {
+                if (_afterUpdate.Count == 0) return;
+                actions = _afterUpdate.ToArray();
+                _afterUpdate.Clear();
+            }
+
+            foreach (var action in actions)
+            {
+                try { action(); }
+                catch (Exception e) { Console.WriteLine($"Error in world after-update action: {e.Message}"); }
+            }
+        }
 
         /// <summary>Raised on the calling thread when an element is added via <see cref="AddElement"/>.</summary>
         public event Action<IWorldElement>? ElementAdded;
@@ -395,6 +435,8 @@ namespace V12.Core
                 }
             }
             finally { Lock.ExitReadLock(); }
+
+            DrainAfterUpdate();
         }
 
         /// <summary>

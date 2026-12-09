@@ -114,6 +114,7 @@ namespace V12.Core.Rendering
         public float SizeX;
         public float SizeY;
         public Color Tint;
+        public WorldBillboardMode SpriteBillboard;
 
         // SVG
         public string SvgContent;
@@ -194,6 +195,10 @@ namespace V12.Core.Rendering
         /// <summary>Explicit target size; 0 uses the UI surface rect.</summary>
         public int Width;
         public int Height;
+
+        /// <summary>User render texture this view renders into, if any.
+        /// Empty renders into the producer-owned surface target.</summary>
+        public Guid RenderTextureId;
     }
 
     /// <summary>

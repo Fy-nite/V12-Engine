@@ -27,6 +27,18 @@ namespace V12.Components
         public float Height { get; set; } = 1f;
 
         private float _tintR = 1f, _tintG = 1f, _tintB = 1f, _tintA = 1f;
+        private WorldBillboardMode _billboard = WorldBillboardMode.None;
+
+        public WorldBillboardMode Billboard
+        {
+            get => _billboard;
+            set
+            {
+                if (_billboard == value) return;
+                _billboard = value;
+                MarkDirty();
+            }
+        }
 
         public float TintR { get => _tintR; set => _tintR = Math.Clamp(value, 0f, 1f); }
         public float TintG { get => _tintG; set => _tintG = Math.Clamp(value, 0f, 1f); }

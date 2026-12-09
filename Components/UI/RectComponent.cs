@@ -1,3 +1,5 @@
+using System;
+using MongoDB.Bson.Serialization.Attributes;
 using V12.Core;
 using V12.Core.Core.Interfaces;
 
@@ -13,6 +15,27 @@ namespace V12.Components.UI
         public float Height { get; set; }
         public string BackgroundColor { get; set; } = string.Empty;
         public float CornerRadius { get; set; }
+
+        /// <summary>Outline thickness in pixels. 0 draws no outline.</summary>
+        public float BorderWidth { get; set; }
+        /// <summary>Outline colour as "#rrggbb". Empty uses the palette border.</summary>
+        public string BorderColor { get; set; } = string.Empty;
+
+        /// <summary>Place the rect at (OffsetX, OffsetY) inside its parent's content
+        /// box instead of letting the parent's layout position it. Used for menus,
+        /// tooltips and other popovers that hang off an anchor element.</summary>
+        public bool Absolute { get; set; }
+        public float OffsetX { get; set; }
+        public float OffsetY { get; set; }
+
+        /// <summary>Optional click handler. A rect that paints a row or a tile is
+        /// the natural hit target for it; nesting a transparent button on top
+        /// makes the click area depend on layout order.</summary>
+        [BsonIgnore]
+        public Action? OnClick { get; set; }
+
+        public void InvokeClick() => OnClick?.Invoke();
+
         public override IWorldElement BuildUI()
         {
             return new Element();

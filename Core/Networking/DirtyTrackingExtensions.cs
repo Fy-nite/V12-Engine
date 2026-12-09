@@ -14,6 +14,14 @@ namespace V12.Core.Networking
         /// <param name="component">The component to mark as dirty.</param>
         public static void RaiseDirty(this IComponent component)
         {
+            // ComponentBase owns the event directly, so the common path does not
+            // pay for GetEvent/GetField reflection on every attach.
+            if (component is V12.Components.ComponentBase typed)
+            {
+                typed.NotifyDirty();
+                return;
+            }
+
             // Access the event via reflection to invoke it
             var eventField = component.GetType().GetEvent("OnDirty");
             if (eventField != null)

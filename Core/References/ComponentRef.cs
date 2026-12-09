@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Linq;
 using MongoDB.Bson.Serialization.Attributes;
 using V12.Core.Core.Interfaces;
@@ -8,7 +8,7 @@ namespace V12.Core.References
     /// <summary>
     /// A stable, author-facing reference to a component. The selector is
     /// "element#component", where the component part may be a name, a type name,
-    /// an indexed type ("MeshRenderer[2]"), or an @uid pin.
+    /// an indexed type ("MeshRendererComponent[2]"), or an @uid pin.
     /// </summary>
     public sealed class ComponentRef
     {

@@ -1,4 +1,4 @@
-# WorldML and the V12 Binding Systems
+﻿# WorldML and the V12 Binding Systems
 
 This guide documents the WorldML scene pipeline and the three different systems
 that V12 calls "binding". They are easy to confuse because they share a word,
@@ -40,9 +40,10 @@ XML string / file
 | `Core/Networking/WorldXmlHotReloader.cs` | Watches `WorldXmlSourceComponent` files and re-parses them on the main thread. |
 | `Components/WorldXmlSourceComponent.cs` | Marks an element as a hot-reload XML source. |
 
-`WorldML.tex` in this folder is the existing format reference. This document
-focuses on the parser/serializer behaviour that matters when you bind code to a
-loaded scene.
+`WorldML.tex` in this folder is the original format paper. Every authoring rule
+(this document covers binding, not authoring) is collected in
+[`../../Docs/WORLDML.md`](../../Docs/WORLDML.md). This document focuses on the
+parser/serializer behaviour that matters when you bind code to a loaded scene.
 
 ### 1.2 Root document
 
@@ -138,8 +139,10 @@ After the component instance is created through its parameterless constructor:
 5. Deferred references are resolved after every component on the element has
    been added.
 
-Property matching is case-insensitive. Only public, writable **properties** are
-set. Public fields are not populated by this parser.
+Property matching is case-insensitive. A public writable **property** is set
+first; when no property matches, a public **scalar field** is set. Fields typed
+as an interface or `IComponent` are skipped, so component references must live
+on properties.
 
 Conversion rules in `SetPropertyIfExists` / `ConvertToType`:
 
@@ -158,7 +161,7 @@ Deferred references use a component name:
 
 ```xml
 <Component type="MeshComponent" name="mesh_data" Shape="Box" />
-<Component type="MeshRenderer" Mesh="mesh_data" />
+<Component type="MeshRendererComponent" Mesh="mesh_data" />
 ```
 
 When the target property is an interface or an `IComponent` type (and is not
@@ -215,7 +218,7 @@ Inline templates:
         <Component type="TransformComponent" x="${x}" y="${y}" z="${z}" />
         <Component type="MeshComponent" name="mesh_data" Shape="Box"
                    Width="1" Height="1" Depth="1" />
-        <Component type="MeshRenderer" Mesh="mesh_data" />
+        <Component type="MeshRendererComponent" Mesh="mesh_data" />
       </Element>
     </Template>
   </Templates>
@@ -303,13 +306,14 @@ What is never written:
 
 Round-trip notes:
 
-- Component `name` attributes are not written: `ComponentBase.Name` is in the
-  excluded set and `EmitComponent` is always called with a null name override.
-  A named reference such as `Mesh="mesh_data"` therefore relies on the
-  component's own string companion or on `OnAttach`'s type-based fallback after
-  a round-trip.
+- Component `name` attributes are written only when the name differs from the
+  type's default (the `Name` an uninitialized instance reports, else the type
+  name minus `Component`), so hand-authored files do not gain a redundant name
+  on every component. A named reference such as `Mesh="mesh_data"` therefore
+  relies on the component's own string companion or on `OnAttach`'s type-based
+  fallback after a round-trip.
 - Component references survive through a string companion property where the
-  component provides one. `MeshRenderer.Mesh` is `[BsonIgnore]`; the serializer
+  component provides one. `MeshRendererComponent.Mesh` is `[BsonIgnore]`; the serializer
   writes `MeshTargetName`, and `OnAttach` re-links it on load, falling back to
   the first compatible component when the name no longer matches.
 - A component that exposes only fields, or only complex properties, will save

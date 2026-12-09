@@ -33,11 +33,72 @@ namespace V12.Core.Diagnostics
             public const uint Capture = 0xF28E2B;
             public const uint Runtime = 0x76B7B2;
             public const uint Renderer = 0xE15759;
+
+            /// <summary>
+            /// Physics backend, locomotion readback, player body and grabbing.
+            /// Every <c>Physics.*</c> zone uses this shade, so the whole
+            /// simulation reads as one band in the timeline.
+            /// </summary>
+            public const uint Physics = 0xEDC948;
+
+            /// <summary>Editor interaction: viewport input, gizmos, inspection.</summary>
+            public const uint Editor = 0xB07AA1;
+
+            /// <summary>Pak loading/packing and gamepak assembly load.</summary>
+            public const uint Pak = 0x9C755F;
+
+            /// <summary>Audio mixing/effects and the voice pipeline.</summary>
+            public const uint Audio = 0xFF9DA7;
         }
 
 #if TRACY
         private static readonly Dictionary<string, CString> PlotNames = new();
         private static readonly object PlotNamesLock = new();
+
+        /// <summary>
+        /// Identity of one <c>BeginZone</c> call site. Tracy wants a source
+        /// location per site, not per call: allocating one every frame grows
+        /// the profiler's source table forever and costs an allocation per
+        /// zone. The map turns that into a one-time cost per call site.
+        /// </summary>
+        private readonly record struct SourceLocationKey(
+            string FilePath, string MemberName, string Name, int LineNumber, uint Color);
+
+        private static readonly Dictionary<SourceLocationKey, ulong> SourceLocations = new();
+        private static readonly object SourceLocationsLock = new();
+
+        private static ulong GetSourceLocation(in SourceLocationKey key)
+        {
+            lock (SourceLocationsLock)
+            {
+                if (SourceLocations.TryGetValue(key, out var cached))
+                    return cached;
+            }
+
+            // Build outside the lock: the native allocator does not touch the
+            // map, and a lost race just allocates one duplicate location.
+            ulong created;
+            using (var cFile = CString.FromString(key.FilePath))
+            using (var cMember = CString.FromString(key.MemberName))
+            using (var cName = CString.FromString(key.Name))
+            {
+                created = PInvoke.TracyAllocSrclocName(
+                    (uint)key.LineNumber,
+                    cFile, (ulong)key.FilePath.Length,
+                    cMember, (ulong)key.MemberName.Length,
+                    cName, (ulong)key.Name.Length,
+                    key.Color);
+            }
+
+            lock (SourceLocationsLock)
+            {
+                if (SourceLocations.TryGetValue(key, out var existing))
+                    return existing;
+
+                SourceLocations[key] = created;
+                return created;
+            }
+        }
 #endif
 
         /// <summary>True when this build was compiled with Tracy support.</summary>
@@ -118,16 +179,8 @@ namespace V12.Core.Diagnostics
             [CallerLineNumber] int lineNumber = 0)
         {
 #if TRACY
-            using var cFile = CString.FromString(filePath);
-            using var cMember = CString.FromString(memberName);
-            using var cName = CString.FromString(name);
-
-            var sourceLocation = PInvoke.TracyAllocSrclocName(
-                (uint)lineNumber,
-                cFile, (ulong)filePath.Length,
-                cMember, (ulong)memberName.Length,
-                cName, (ulong)name.Length,
-                color);
+            var key = new SourceLocationKey(filePath, memberName, name, lineNumber, color);
+            ulong sourceLocation = GetSourceLocation(key);
 
             var context = PInvoke.TracyEmitZoneBeginAlloc(sourceLocation, 1);
 

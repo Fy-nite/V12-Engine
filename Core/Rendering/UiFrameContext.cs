@@ -13,4 +13,8 @@ public readonly record struct UiFrameContext(
     UIFrame Captured,
     PaperFrame Screen,
     int Width,
-    int Height);
+    int Height,
+    bool UiChanged = true,
+    // Physical pixel size of the UI surface; 0 falls back to Width/Height.
+    int PixelWidth = 0,
+    int PixelHeight = 0);

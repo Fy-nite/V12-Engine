@@ -75,6 +75,7 @@ namespace V12.Components
             _offsetY   = offsetY;
             _billboard = billboard;
         }
+
         public override IWorldElement BuildUI()
         {
             return new Element();

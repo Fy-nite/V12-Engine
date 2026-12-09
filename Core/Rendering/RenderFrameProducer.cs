@@ -37,7 +37,15 @@ public sealed class RenderFrameProducer : IDisposable
         public float[]? BoneWeights;
         public int[]? BoneIndices;
         public MeshData Data = MeshData.Empty;
+        public string Key = "";
         public long Version;
+    }
+
+    private sealed class MaterialState
+    {
+        public SnapshotMaterial Material;
+        public MaterialHandle Handle;
+        public DrawOverride[] Overrides = Array.Empty<DrawOverride>();
     }
 
     private readonly RenderRenderer _renderer;
@@ -46,16 +54,31 @@ public sealed class RenderFrameProducer : IDisposable
     private readonly PaperUiDrawBuilder _uiBuilder;
     private readonly Dictionary<long, RenderTargetHandle> _viewTargets = new();
     private readonly Dictionary<long, (int Width, int Height)> _viewTargetSizes = new();
+    private readonly Dictionary<long, (int Width, int Height)> _viewTargetPending = new();
+    private readonly Dictionary<long, float> _viewTargetSettle = new();
     private readonly Dictionary<long, int> _viewTargetRetire = new();
     private RenderTargetHandle? _uiTarget;
     private (int Width, int Height) _uiTargetSize;
+    private bool _uiTargetOpaque;
     private int _uiTargetRetire;
     private readonly IUiSource? _uiSource;
     private IReadOnlyDictionary<long, PaperFrame>? _worldCanvasFrames;
     private readonly WorldUiInput? _worldUiInput;
     private readonly Dictionary<long, MeshState> _meshStates = new();
+    private readonly Dictionary<(long ElementId, bool VertexColors), MaterialState> _materialStates = new();
+    private readonly HashSet<long> _activeElements = new();
+    private readonly HashSet<long> _activeSprites = new();
+    private readonly Dictionary<long, int> _skinIndexById = new();
+    private readonly List<long> _removeElementStates = new();
+    private readonly List<(long ElementId, bool VertexColors)> _removeMaterialStates = new();
     private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
     private readonly Func<string, TextureData?>? _textureLoader;
+    private readonly Func<string, int, int, TextureData?>? _svgRasterizer;
+    private readonly RendererFeature _features;
+    private readonly RenderTextureRegistry? _renderTextures;
+    private readonly HashSet<RenderTargetHandle> _externalViewTargets = new();
+    private readonly Dictionary<long, (long Version, MeshHandle Handle)> _spriteMeshes = new();
+    private readonly Dictionary<long, TextureData> _svgTextureData = new();
     private int _viewportWidth;
     private int _viewportHeight;
     private long _nextMeshVersion;
@@ -68,7 +91,9 @@ public sealed class RenderFrameProducer : IDisposable
         RenderFramePool? pool = null,
         Func<string, TextureData?>? textureLoader = null,
         InputService? input = null,
-        IUiSource? uiSource = null)
+        IUiSource? uiSource = null,
+        Func<string, int, int, TextureData?>? svgRasterizer = null,
+        RenderTextureRegistry? renderTextures = null)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         _renderer = renderer;
@@ -79,6 +104,9 @@ public sealed class RenderFrameProducer : IDisposable
         _resources = new RendererResourceCache(renderer);
         _uiBuilder = new PaperUiDrawBuilder(_resources);
         _textureLoader = textureLoader;
+        _svgRasterizer = svgRasterizer;
+        _renderTextures = renderTextures;
+        _features = renderer.Capabilities.Features;
 
         // When the host supplies input, the producer also owns world-canvas
         // pointer picking, hover feeding and keyboard focus - all engine-side.
@@ -89,6 +117,11 @@ public sealed class RenderFrameProducer : IDisposable
     }
 
     public RendererResourceCache Resources => _resources;
+
+    /// <summary>User render textures feeding view targets and material sampling.
+    /// Falls back to the live GameRoot's registry when none was passed in.</summary>
+    private RenderTextureRegistry? RenderTextures
+        => _renderTextures ?? GameRoot.Instance?.RenderTextures;
 
     /// <summary>The UI package implementation (world layout + canvas input). Null
     /// when the host did not opt into world-space UI.</summary>
@@ -132,6 +165,8 @@ public sealed class RenderFrameProducer : IDisposable
         _resources.BeginFrame();
         _pool.Epoch = _resources.CurrentEpoch;
 
+        RenderTextures?.UploadAllDirty(_renderer);
+
         if (!_pool.TryRent(out var builder))
         {
             lease = null;
@@ -139,7 +174,8 @@ public sealed class RenderFrameProducer : IDisposable
         }
 
         var env = environment ?? RenderEnvironmentData.Default;
-        EnsureViewTargets(snapshot, uiFrame);
+
+        EnsureViewTargets(snapshot, uiFrame, deltaTime);
         EnsureUiTarget(uiFrame);
         if (uiFrame is { } worldUiContext)
             PrepareWorldCanvases(worldUiContext, snapshot);
@@ -199,21 +235,45 @@ public sealed class RenderFrameProducer : IDisposable
             _renderer.DestroyRenderTarget(uiTarget);
             _uiTarget = null;
         }
+        RenderTextures?.DestroyAllGpu(_renderer);
         foreach (var target in _viewTargets.Values)
-            _renderer.DestroyRenderTarget(target);
+        {
+            if (!_externalViewTargets.Contains(target))
+                _renderer.DestroyRenderTarget(target);
+        }
+        _externalViewTargets.Clear();
         _viewTargets.Clear();
         _viewTargetSizes.Clear();
+        _viewTargetPending.Clear();
+        _viewTargetSettle.Clear();
         _viewTargetRetire.Clear();
         _meshStates.Clear();
     }
 
-    private void EnsureViewTargets(FrameSnapshot snapshot, UiFrameContext? uiFrame)
+    private void EnsureViewTargets(FrameSnapshot snapshot, UiFrameContext? uiFrame, float deltaTime)
     {
         var active = new HashSet<long>();
 
         foreach (var view in snapshot.Views)
         {
             if (!view.IsActive) continue;
+
+            // A view bound to a user render texture renders into that texture's
+            // own target at its fixed size — no surface rect or resize settle.
+            if (view.RenderTextureId != Guid.Empty
+                && RenderTextures?.TryGet(view.RenderTextureId, out var renderTexture) == true
+                && renderTexture.UseAsCameraTarget)
+            {
+                active.Add(view.ViewId);
+                var handle = renderTexture.EnsureRenderTarget(_renderer);
+                _viewTargets[view.ViewId] = handle;
+                _viewTargetSizes[view.ViewId] = (renderTexture.Width, renderTexture.Height);
+                _externalViewTargets.Add(handle);
+                _viewTargetPending.Remove(view.ViewId);
+                _viewTargetSettle.Remove(view.ViewId);
+                continue;
+            }
+
             if (!TryResolveViewRect(view, uiFrame, out var rect)) continue;
 
             int width = Math.Max(1, (int)MathF.Round(rect.Width));
@@ -225,10 +285,30 @@ public sealed class RenderFrameProducer : IDisposable
                 if (_viewTargetSizes.TryGetValue(view.ViewId, out var size) &&
                     size.Width == width && size.Height == height)
                 {
+                    _viewTargetPending.Remove(view.ViewId);
+                    _viewTargetSettle.Remove(view.ViewId);
                     continue;
                 }
 
+                // A splitter drag changes the rect every frame. Reallocating the
+                // SubViewport each frame leaves stale pixels in the new texture
+                // (smearing, garbled text). Keep rendering into the current
+                // target and let the UI stretch it until the rect settles.
+                if (!_viewTargetPending.TryGetValue(view.ViewId, out var pending) ||
+                    pending.Width != width || pending.Height != height)
+                {
+                    _viewTargetPending[view.ViewId] = (width, height);
+                    _viewTargetSettle[view.ViewId] = 0.12f;
+                    continue;
+                }
+
+                _viewTargetSettle[view.ViewId] = _viewTargetSettle.GetValueOrDefault(view.ViewId) - deltaTime;
+                if (_viewTargetSettle[view.ViewId] > 0f)
+                    continue;
+
                 _renderer.ResizeRenderTarget(existing, width, height);
+                _viewTargetPending.Remove(view.ViewId);
+                _viewTargetSettle.Remove(view.ViewId);
             }
             else
             {
@@ -248,6 +328,15 @@ public sealed class RenderFrameProducer : IDisposable
         foreach (var id in _viewTargets.Keys.ToArray())
         {
             if (active.Contains(id)) continue;
+
+            // User render textures own their targets; only drop the bookkeeping.
+            if (_externalViewTargets.Contains(_viewTargets[id]))
+            {
+                _viewTargets.Remove(id);
+                _viewTargetSizes.Remove(id);
+                _viewTargetRetire.Remove(id);
+                continue;
+            }
 
             // The UI material that sampled this target survives one cache
             // frame. Retire the target only after the cache has dropped its
@@ -279,26 +368,50 @@ public sealed class RenderFrameProducer : IDisposable
             return;
         }
 
-        int width = Math.Max(1, ui.Width > 0 ? ui.Width : ui.Screen.Width);
-        int height = Math.Max(1, ui.Height > 0 ? ui.Height : ui.Screen.Height);
+        int width = Math.Max(1, ui.PixelWidth > 0 ? ui.PixelWidth
+            : ui.Width > 0 ? ui.Width : ui.Screen.Width);
+        int height = Math.Max(1, ui.PixelHeight > 0 ? ui.PixelHeight
+            : ui.Height > 0 ? ui.Height : ui.Screen.Height);
         _uiTargetRetire = 0;
+
+        // A tool that owns the screen (the editor) registers an opaque backdrop.
+        // Its UI target must be opaque too, or the presenter composites the
+        // transparent target over the 3D scene and the dark surface disappears.
+        var backdrop = V12.Core.GameRoot.Instance?.Registry.Get<V12.Core.UI.Paper.IUiBackdrop>();
+        bool opaque = backdrop is { Enabled: true };
+        var clear = opaque
+            ? new Vector4(backdrop!.Color.X, backdrop.Color.Y, backdrop.Color.Z, 1f)
+            : new Vector4(0f, 0f, 0f, 0f);
 
         if (_uiTarget is { } existing)
         {
-            if (_uiTargetSize.Width == width && _uiTargetSize.Height == height)
+            if (_uiTargetOpaque != opaque)
+            {
+                _renderer.DestroyRenderTarget(existing);
+                _uiTarget = null;
+            }
+            else if (_uiTargetSize.Width == width && _uiTargetSize.Height == height)
+            {
                 return;
-
-            _renderer.ResizeRenderTarget(existing, width, height);
-            _uiTargetSize = (width, height);
-            return;
+            }
+            else
+            {
+                _renderer.ResizeRenderTarget(existing, width, height);
+                _uiTargetSize = (width, height);
+                return;
+            }
         }
+
+
 
         _uiTarget = _renderer.CreateRenderTarget(new RenderTargetDesc(
             width,
             height,
-            Transparent: true,
-            OwnWorld3D: true));
+            Transparent: !opaque,
+            OwnWorld3D: true,
+            ClearColor: clear));
         _uiTargetSize = (width, height);
+        _uiTargetOpaque = opaque;
     }
 
     /// <summary>
@@ -308,6 +421,12 @@ public sealed class RenderFrameProducer : IDisposable
     private void PrepareWorldCanvases(UiFrameContext ui, FrameSnapshot snapshot)
     {
         if (_uiSource == null)
+            return;
+
+        // The host reused its last captured UI. World-canvas surfaces and their
+        // laid-out frames are still valid, so do not re-emit them just because
+        // the 3D scene moved.
+        if (!ui.UiChanged)
             return;
 
         // Surfaces must exist before input is fed, and input must be in place
@@ -376,6 +495,7 @@ public sealed class RenderFrameProducer : IDisposable
         _renderer.DestroyRenderTarget(target);
         _uiTarget = null;
         _uiTargetSize = default;
+        _uiTargetOpaque = false;
         _uiTargetRetire = 0;
     }
 
@@ -569,11 +689,21 @@ public sealed class RenderFrameProducer : IDisposable
 
     private void BuildItems(FrameSnapshot snapshot, RenderFrameBuilder builder)
     {
-        var activeElements = new HashSet<long>();
-        var skinIndexById = new Dictionary<long, int>();
+        _activeElements.Clear();
+        _activeSprites.Clear();
+        _skinIndexById.Clear();
 
         foreach (var renderable in snapshot.Renderables)
         {
+            // Sprites and SVGs are ordinary textured quads on the frame
+            // contract. The producer owns their geometry and material so every
+            // backend draws them through the normal draw-item path.
+            if (renderable.NodeType is SnapshotNodeType.Sprite or SnapshotNodeType.Svg)
+            {
+                BuildSprite(renderable, builder);
+                continue;
+            }
+
             if (!IsMeshNode(renderable.NodeType) ||
                 renderable.MeshPoints is null ||
                 renderable.MeshPoints.Length < 9)
@@ -581,38 +711,67 @@ public sealed class RenderFrameProducer : IDisposable
                 continue;
             }
 
-            activeElements.Add(renderable.ElementId);
+            _activeElements.Add(renderable.ElementId);
 
             var mesh = GetMesh(renderable);
             var snapshotMaterial = ReadMaterial(renderable);
-            var material = GetMaterial(
-                snapshotMaterial,
-                renderable.MeshColors is { Length: > 0 },
-                out var shaderReflection);
+            bool vertexColors = renderable.MeshColors is { Length: > 0 };
 
-            // A custom shader owns its uniforms, so the built-in override table
-            // (indexed by BuiltInMaterialParameters) does not apply. Map the
-            // material fields onto the custom shader's own reflection instead.
+            // Build the material and its per-draw override table once per
+            // element. A moving object changes its transform every frame but its
+            // material almost never does; rebuilding the key strings, texture
+            // binding lists and override arrays for every renderable every frame
+            // was the largest managed allocation source in the frame path.
+            var materialKey = (renderable.ElementId, vertexColors);
+            if (!_materialStates.TryGetValue(materialKey, out var materialState) ||
+                !materialState.Material.Equals(snapshotMaterial))
+            {
+                var handle = GetMaterial(snapshotMaterial, vertexColors, out var shaderReflection);
+
+                // A custom shader owns its uniforms, so the built-in override
+                // table (indexed by BuiltInMaterialParameters) does not apply.
+                // Map the material fields onto the shader's own reflection.
+                var overrides = shaderReflection is null
+                    ? BuildBuiltInOverrides(snapshotMaterial)
+                    : BuildCustomOverrides(shaderReflection, snapshotMaterial);
+
+                materialState = new MaterialState
+                {
+                    Material = snapshotMaterial,
+                    Handle = handle,
+                    Overrides = overrides.Count > 0 ? overrides.ToArray() : Array.Empty<DrawOverride>(),
+                };
+                _materialStates[materialKey] = materialState;
+            }
+
+            // The producer caches the handle, so it must also tell the resource
+            // cache the material is still on screen. Otherwise the eviction pass
+            // destroys it and the next frame submits a stale handle.
+            _resources.TouchMaterial(materialState.Handle);
+
             int overridesIndex = -1;
-            List<DrawOverride> overrides = shaderReflection is null
-                ? BuildBuiltInOverrides(snapshotMaterial)
-                : BuildCustomOverrides(shaderReflection, snapshotMaterial);
-
-            if (overrides.Count > 0)
+            if (materialState.Overrides.Length > 0)
             {
                 overridesIndex = builder.DrawOverrides.Count;
-                builder.DrawOverrides.Add(new DrawOverrides(overrides.ToArray()));
+                builder.DrawOverrides.Add(new DrawOverrides(materialState.Overrides));
             }
 
             int skinIndex = -1;
-            if (renderable.SkinId != 0 &&
+            if (renderable.SkinId != 0 && !Supports(RendererFeature.Skeletons))
+            {
+                WarnOnce(
+                    "skins",
+                    "Renderer does not advertise {Feature}; drawing skinned mesh in bind pose",
+                    "Skeletons");
+            }
+            else if (renderable.SkinId != 0 &&
                 renderable.SkinBoneLocals is { Length: > 0 } boneLocals &&
                 renderable.SkinBoneParents is { } boneParents &&
                 renderable.SkinInverseBinds is { } inverseBinds)
             {
                 skinIndex = EnsureSkin(
                     builder,
-                    skinIndexById,
+                    _skinIndexById,
                     renderable.SkinId,
                     renderable.SkinWorld,
                     boneLocals,
@@ -626,7 +785,7 @@ public sealed class RenderFrameProducer : IDisposable
                 WorldId = renderable.WorldId,
                 ViewId = renderable.ViewId,
                 Mesh = mesh,
-                Material = material,
+                Material = materialState.Handle,
                 World = renderable.Transform,
                 Clip = ClipRect.None,
                 SortKey = 0,
@@ -637,11 +796,214 @@ public sealed class RenderFrameProducer : IDisposable
             });
         }
 
-        foreach (var id in _meshStates.Keys.ToArray())
+        _removeElementStates.Clear();
+        foreach (var id in _meshStates.Keys)
         {
-            if (!activeElements.Contains(id))
-                _meshStates.Remove(id);
+            if (!_activeElements.Contains(id))
+                _removeElementStates.Add(id);
         }
+        foreach (var id in _removeElementStates)
+            _meshStates.Remove(id);
+
+        _removeMaterialStates.Clear();
+        foreach (var key in _materialStates.Keys)
+        {
+            if (!_activeElements.Contains(key.ElementId))
+                _removeMaterialStates.Add(key);
+        }
+        foreach (var key in _removeMaterialStates)
+            _materialStates.Remove(key);
+
+        _removeElementStates.Clear();
+        foreach (var id in _spriteMeshes.Keys)
+        {
+            if (!_activeSprites.Contains(id))
+                _removeElementStates.Add(id);
+        }
+        foreach (var id in _removeElementStates)
+            _spriteMeshes.Remove(id);
+    }
+
+    /// <summary>
+    /// Emits a Sprite or SVG element as a textured, unlit quad. The frame
+    /// carries only ordinary geometry and a material, so renderers do not need
+    /// sprite-specific APIs.
+    /// </summary>
+    private void BuildSprite(in RenderableSnapshot renderable, RenderFrameBuilder builder)
+    {
+        float width = MathF.Max(0.0001f, renderable.SizeX);
+        float height = MathF.Max(0.0001f, renderable.SizeY);
+
+        _activeSprites.Add(renderable.ElementId);
+
+        var texture = GetSpriteTexture(renderable, width, height);
+        var tint = new Vector4(
+            renderable.Tint.R / 255f,
+            renderable.Tint.G / 255f,
+            renderable.Tint.B / 255f,
+            renderable.Tint.A / 255f);
+
+        bool transparent = tint.W < 0.999f || texture is not null;
+        var shader = _resources.GetOrCreateShader(BuiltInShader.Unlit);
+        var bindings = texture is { } textureHandle
+            ? new[] { new MaterialTextureBinding(BuiltInTextureSlots.Albedo, textureHandle) }
+            : Array.Empty<MaterialTextureBinding>();
+
+        var desc = new MaterialDesc(
+            Blend: transparent ? BlendMode.Alpha : BlendMode.Opaque,
+            Cull: CullMode.None,
+            DepthTest: true,
+            DepthWrite: !transparent,
+            Lit: false,
+            CastShadows: false,
+            ReceiveShadows: false,
+            Parameters: new[] { MaterialValue.From(tint) },
+            Textures: bindings,
+            Billboard: renderable.SpriteBillboard switch
+            {
+                WorldBillboardMode.Enabled => BillboardMode.Enabled,
+                WorldBillboardMode.YAxis => BillboardMode.YAxis,
+                _ => BillboardMode.None,
+            });
+
+        long materialVersion = HashCode.Combine(
+            tint,
+            renderable.NodeType,
+            renderable.SpriteBillboard,
+            texture?.Value.Id ?? 0,
+            texture?.Value.Generation ?? 0);
+        var material = _resources.GetOrCreateMaterial(
+            $"sprite-material:{renderable.ElementId}",
+            shader,
+            desc,
+            materialVersion);
+
+        var mesh = GetSpriteMesh(renderable, width, height);
+        builder.Items.Add(new DrawItem
+        {
+            ElementId = renderable.ElementId,
+            WorldId = renderable.WorldId,
+            ViewId = renderable.ViewId,
+            Mesh = mesh,
+            Material = material,
+            World = renderable.Transform,
+            Clip = ClipRect.None,
+            SortKey = 0,
+            LayerMask = renderable.LayerMask == 0 ? RenderLayers.Default : renderable.LayerMask,
+            Active = true,
+            OverridesIndex = -1,
+            SkinIndex = -1,
+        });
+    }
+
+    private TextureHandle? GetSpriteTexture(
+        in RenderableSnapshot renderable,
+        float width,
+        float height)
+    {
+        if (renderable.NodeType == SnapshotNodeType.Sprite)
+        {
+            string? path = EmptyToNull(renderable.TextureSource);
+            return TryCreateTexture(path, TextureColorSpace.Srgb, out var texture)
+                ? texture
+                : null;
+        }
+
+        if (renderable.NodeType != SnapshotNodeType.Svg ||
+            string.IsNullOrWhiteSpace(renderable.SvgContent) ||
+            _svgRasterizer is null)
+        {
+            return null;
+        }
+
+        int pixelWidth = 512;
+        int pixelHeight = Math.Clamp(
+            (int)MathF.Round(pixelWidth * (height / MathF.Max(0.0001f, width))),
+            16,
+            2048);
+
+        long version = HashCode.Combine(renderable.SvgContent, pixelWidth, pixelHeight);
+        if (!_svgTextureData.TryGetValue(version, out var data))
+        {
+            data = _svgRasterizer(renderable.SvgContent, pixelWidth, pixelHeight);
+            if (data is null)
+                return null;
+
+            data = data with { ColorSpace = TextureColorSpace.Srgb };
+
+            // Keep this small: inline SVGs are few, and the renderer cache owns
+            // the GPU lifetime. Clearing on growth prevents an editor with
+            // constantly changing icons from retaining every revision.
+            if (_svgTextureData.Count > 128)
+                _svgTextureData.Clear();
+            _svgTextureData[version] = data;
+        }
+
+        return _resources.GetOrCreateTexture(
+            $"svg:{version}:{pixelWidth}x{pixelHeight}",
+            data,
+            version);
+    }
+
+    private MeshHandle GetSpriteMesh(
+        in RenderableSnapshot renderable,
+        float width,
+        float height)
+    {
+        long version = HashCode.Combine(width, height, (int)renderable.NodeType);
+        if (_spriteMeshes.TryGetValue(renderable.ElementId, out var state) &&
+            state.Version == version)
+        {
+            _resources.TouchMesh(state.Handle);
+            return state.Handle;
+        }
+
+        float halfWidth = width * 0.5f;
+        float halfHeight = height * 0.5f;
+        var positions = new[]
+        {
+            new Vector3(-halfWidth, halfHeight, 0f),
+            new Vector3(halfWidth, halfHeight, 0f),
+            new Vector3(-halfWidth, -halfHeight, 0f),
+            new Vector3(halfWidth, -halfHeight, 0f),
+        };
+        var normals = new[]
+        {
+            Vector3.UnitZ,
+            Vector3.UnitZ,
+            Vector3.UnitZ,
+            Vector3.UnitZ,
+        };
+        var uvs = new[]
+        {
+            new Vector2(0f, 0f),
+            new Vector2(1f, 0f),
+            new Vector2(0f, 1f),
+            new Vector2(1f, 1f),
+        };
+        var colors = new[]
+        {
+            Vector4.One,
+            Vector4.One,
+            Vector4.One,
+            Vector4.One,
+        };
+        var indices = new uint[] { 0, 2, 1, 2, 3, 1 };
+
+        var data = MeshDataFactory.CreatePositionNormalUv0Color(
+            positions,
+            normals,
+            uvs,
+            colors,
+            indices);
+
+        var handle = _resources.GetOrCreateMesh(
+            $"sprite-mesh:{renderable.ElementId}",
+            data,
+            version);
+
+        _spriteMeshes[renderable.ElementId] = (version, handle);
+        return handle;
     }
 
     /// <summary>
@@ -712,15 +1074,13 @@ public sealed class RenderFrameProducer : IDisposable
                     renderable.MeshTangents,
                     renderable.MeshBoneWeights,
                     renderable.MeshBoneIndices),
+                Key = "mesh:" + renderable.ElementId.ToString(CultureInfo.InvariantCulture),
                 Version = ++_nextMeshVersion,
             };
             _meshStates[renderable.ElementId] = state;
         }
 
-        return _resources.GetOrCreateMesh(
-            "mesh:" + renderable.ElementId.ToString(CultureInfo.InvariantCulture),
-            state.Data,
-            state.Version);
+        return _resources.GetOrCreateMesh(state.Key, state.Data, state.Version);
     }
 
     private MaterialHandle GetMaterial(
@@ -989,6 +1349,9 @@ public sealed class RenderFrameProducer : IDisposable
         return TryCreateTexture(path, colorSpace, out texture);
     }
 
+    private bool Supports(RendererFeature feature)
+        => (_features & feature) == feature;
+
     private void WarnOnce(string key, string message, string value)
     {
         if (_warned.Add(key))
@@ -1007,9 +1370,32 @@ public sealed class RenderFrameProducer : IDisposable
         bindings.Add(new MaterialTextureBinding(slot, handle));
     }
 
+    /// <summary>Resolves <c>v12://RenderTextures/&lt;name&gt;</c> material/sprite
+    /// paths to a registered user render texture's sample handle.</summary>
+    private bool TryGetRenderTextureHandle(string? path, out TextureHandle texture)
+    {
+        texture = default;
+        var registry = RenderTextures;
+        if (registry == null || string.IsNullOrEmpty(path))
+            return false;
+
+        const string prefix = "v12://RenderTextures/";
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!registry.TryGet(path.Substring(prefix.Length), out var renderTexture))
+            return false;
+
+        texture = renderTexture.EnsureSampleHandle(_renderer);
+        return true;
+    }
+
     private bool TryCreateTexture(string? path, TextureColorSpace colorSpace, out TextureHandle texture)
     {
         texture = default;
+        if (TryGetRenderTextureHandle(path, out texture))
+            return true;
+
         if (_textureLoader is null || string.IsNullOrWhiteSpace(path))
             return false;
 
@@ -1129,6 +1515,15 @@ public sealed class RenderFrameProducer : IDisposable
 
     private void BuildParticles(FrameSnapshot snapshot, RenderFrameBuilder builder)
     {
+        if (!Supports(RendererFeature.Particles))
+        {
+            WarnOnce(
+                "particles",
+                "Renderer does not advertise {Feature}; skipping particle emitters",
+                "Particles");
+            return;
+        }
+
         foreach (var renderable in snapshot.Renderables)
         {
             if (renderable.NodeType != SnapshotNodeType.Particle)
@@ -1202,7 +1597,7 @@ public sealed class RenderFrameProducer : IDisposable
                 Range = renderable.LightRange,
                 InnerCone = inner,
                 OuterCone = outer,
-                CastShadows = true,
+                CastShadows = Supports(RendererFeature.Shadows),
                 LayerMask = RenderLayers.Default,
             });
         }

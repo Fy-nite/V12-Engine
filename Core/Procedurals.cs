@@ -16,7 +16,7 @@ namespace V12.Core
             b.AddComponent(new ColliderComponent() { Name = boxname });
             var mesh = new MeshComponent() { Shape= MeshShape.Box };
             b.AddComponent(mesh);
-            b.AddComponent(new MeshRenderer { Mesh = mesh});
+            b.AddComponent(new MeshRendererComponent { Mesh = mesh});
             return b;
         }
     }

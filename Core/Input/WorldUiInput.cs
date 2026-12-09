@@ -24,6 +24,7 @@ namespace V12.Core.Input
         private bool _leftDown;
         private long _hoveredId;
         private long _focusedId;
+        private bool _ownsKeyboard;
         private float _hoverPixelX;
         private float _hoverPixelY;
         private bool _disposed;
@@ -45,7 +46,28 @@ namespace V12.Core.Input
         {
             if (_focusedId == 0) return;
             _focusedId = 0;
-            _input.UiCapturesKeyboard = false;
+            SyncKeyboardCapture();
+        }
+
+        /// <summary>
+        /// Keyboard capture is shared with the screen-space UI handler. A world
+        /// canvas only claims it while focused, and only releases it if it was
+        /// the one holding it; overwriting it every frame stomped a focused
+        /// Paper text field (search boxes, inspector fields) on hosts with no
+        /// world UI.
+        /// </summary>
+        private void SyncKeyboardCapture()
+        {
+            if (_focusedId != 0)
+            {
+                _input.UiCapturesKeyboard = true;
+                _ownsKeyboard = true;
+            }
+            else if (_ownsKeyboard)
+            {
+                _input.UiCapturesKeyboard = false;
+                _ownsKeyboard = false;
+            }
         }
 
         /// <summary>
@@ -65,7 +87,7 @@ namespace V12.Core.Input
             FeedSurfaces();
 
             _input.UiCapturesPointer = _hoveredId != 0;
-            _input.UiCapturesKeyboard = _focusedId != 0;
+            SyncKeyboardCapture();
         }
 
         public void OnInputEvent(InputEvent evt)
@@ -115,7 +137,7 @@ namespace V12.Core.Input
             }
 
             _input.UiCapturesPointer = _hoveredId != 0;
-            _input.UiCapturesKeyboard = _focusedId != 0;
+            SyncKeyboardCapture();
         }
 
         private void HandleKey(InputEvent evt, InputKey key)
@@ -187,7 +209,11 @@ namespace V12.Core.Input
             _disposed = true;
             _input.UnregisterHandler(this);
             _input.UiCapturesPointer = false;
-            _input.UiCapturesKeyboard = false;
+            if (_ownsKeyboard)
+            {
+                _input.UiCapturesKeyboard = false;
+                _ownsKeyboard = false;
+            }
         }
     }
 }

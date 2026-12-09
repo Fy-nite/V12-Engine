@@ -58,6 +58,13 @@ namespace V12.Core.Introspection
             if (!Writable(root, world, out var authorityError))
                 return authorityError;
 
+            // The caller may omit WorldId and let the target id (or the focused
+            // world, for Spawn) select the world. Record the resolved id on the
+            // command so the journal, replay and export show the world that was
+            // actually written instead of an all-zero Guid.
+            if (command.WorldId == Guid.Empty)
+                command.WorldId = world.Id;
+
             receipt.WorldName = world.WorldName;
 
             if (command.Op == SceneOp.Spawn)
@@ -125,7 +132,22 @@ namespace V12.Core.Introspection
             var element = new Element(string.IsNullOrWhiteSpace(command.Name) ? "Element" : command.Name);
 
             if (command.Transform is { } transform)
+            {
+                // A JSON transform that only carries a position deserializes
+                // into a default TRS: zero quaternion and zero scale. Neither
+                // is a usable spawn pose, and a zero scale makes the element
+                // invisible. Treat the zero defaults as "omitted" for a spawn;
+                // an explicit non-zero scale/rotation is kept.
+                if (transform.Rotation == default)
+                    transform.Rotation = Quaternion.Identity;
+                if (transform.Scale == Vector3.Zero)
+                    transform.Scale = Vector3.One;
+
+                // Keep the journal/replay entry equal to the pose actually
+                // applied, rather than the zero-defaulted deserialized value.
+                command.Transform = transform;
                 element.LocalTransform = transform;
+            }
 
             if (command.ParentId != 0)
             {

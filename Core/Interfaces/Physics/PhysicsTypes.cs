@@ -59,6 +59,15 @@ namespace V12.Core.Interfaces.Physics
         /// <summary>Keep the body upright by ignoring angular motion (character bodies).</summary>
         public bool LockRotation;
 
+        /// <summary>
+        /// Distance of the downward ground probe that feeds
+        /// <see cref="IPhysicsBody.IsOnFloor"/>. Zero uses the default: a character
+        /// controller probes half its height plus 0.15m, a plain dynamic body does
+        /// not probe at all. Set it explicitly for a dynamic character capsule that
+        /// needs to know when it is standing.
+        /// </summary>
+        public float GroundProbeDistance;
+
         /// <summary>True for every type except <see cref="PhysicsBodyType.Dynamic"/>.</summary>
         public bool IsKinematic => Type != PhysicsBodyType.Dynamic;
         public bool IsCharacterController => Type == PhysicsBodyType.Character;
@@ -66,7 +75,7 @@ namespace V12.Core.Interfaces.Physics
         public PhysicsBodyDesc(Vector3 position, Quaternion rotation, MeshShape shape, Vector3 size,
             float mass, PhysicsBodyType type, bool isTrigger = false, float gravityScale = 1f,
             float linearDamping = 0f, float angularDamping = 0f, bool canSleep = true,
-            bool lockRotation = false)
+            bool lockRotation = false, float groundProbeDistance = 0f)
         {
             Position = position;
             Rotation = rotation;
@@ -80,6 +89,7 @@ namespace V12.Core.Interfaces.Physics
             AngularDamping = angularDamping;
             CanSleep = canSleep;
             LockRotation = lockRotation;
+            GroundProbeDistance = groundProbeDistance;
         }
 
         /// <summary>

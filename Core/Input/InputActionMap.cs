@@ -38,6 +38,13 @@ namespace V12.Core.Input
     /// </remarks>
     public class InputActionMap : IInputHandler
     {
+        /// <summary>
+        /// Sentinel device id for bindings that should answer to any pad. Use it
+        /// when a game only cares that "some controller" pressed a button; use a
+        /// concrete device id when two pads must stay separate.
+        /// </summary>
+        public const int AnyDevice = -1;
+
         /// <summary>Descriptive name for this map (for logging/debugging).</summary>
         public string Name { get; set; } = "ActionMap";
 
@@ -52,6 +59,9 @@ namespace V12.Core.Input
             public readonly GamepadButton? PadButton;
             public readonly GamepadAxis? PadAxis;
 
+            /// <summary>Pad device id, or <see cref="AnyDevice"/> for any pad.</summary>
+            public readonly int Device;
+
             public bool IsKey => Key.HasValue;
             public bool IsPadButton => PadButton.HasValue;
             public bool IsPadAxis => PadAxis.HasValue;
@@ -62,6 +72,7 @@ namespace V12.Core.Input
                 Key = null;
                 PadButton = null;
                 PadAxis = null;
+                Device = AnyDevice;
             }
 
             public InputSource(InputKey key)
@@ -70,22 +81,25 @@ namespace V12.Core.Input
                 Key = key;
                 PadButton = null;
                 PadAxis = null;
+                Device = AnyDevice;
             }
 
-            public InputSource(GamepadButton button)
+            public InputSource(GamepadButton button, int device = AnyDevice)
             {
                 Name = null;
                 Key = null;
                 PadButton = button;
                 PadAxis = null;
+                Device = device;
             }
 
-            public InputSource(GamepadAxis axis)
+            public InputSource(GamepadAxis axis, int device = AnyDevice)
             {
                 Name = null;
                 Key = null;
                 PadButton = null;
                 PadAxis = axis;
+                Device = device;
             }
 
             public bool IsName => Name is not null;
@@ -109,18 +123,19 @@ namespace V12.Core.Input
         private readonly Dictionary<string, AxisBinding> _axisBindings = new();
         private readonly Dictionary<string, ButtonBinding> _buttonBindings = new();
 
-        // Raw state published by the host.
+        // Raw state published by the host. Pad state is keyed by device so two
+        // controllers do not overwrite one another.
         private readonly HashSet<InputKey> _keyHeld = new();
-        private readonly HashSet<GamepadButton> _padHeld = new();
-        private readonly Dictionary<GamepadAxis, float> _padAxisValues = new();
+        private readonly HashSet<(int Device, GamepadButton Button)> _padHeld = new();
+        private readonly Dictionary<(int Device, GamepadAxis Axis), float> _padAxisValues = new();
         private readonly HashSet<string> _nameHeld = new();
         private readonly Dictionary<string, float> _nameAxisValues = new();
         private readonly HashSet<string> _nameDownPending = new();
         private readonly HashSet<string> _nameUpPending = new();
         private readonly HashSet<InputKey> _keyDownPending = new();
         private readonly HashSet<InputKey> _keyUpPending = new();
-        private readonly HashSet<GamepadButton> _padDownPending = new();
-        private readonly HashSet<GamepadButton> _padUpPending = new();
+        private readonly HashSet<(int Device, GamepadButton Button)> _padDownPending = new();
+        private readonly HashSet<(int Device, GamepadButton Button)> _padUpPending = new();
 
         // Resolved per-frame action state.
         private readonly Dictionary<string, float> _axisValues = new();
@@ -181,6 +196,20 @@ namespace V12.Core.Input
                 _axisBindings[actionName] = PadAxis(positiveAxis, negativeAxis);
         }
 
+        /// <summary>Replaces an axis action with one axis from a specific pad.</summary>
+        public void BindAxis(string actionName, int device, GamepadAxis positiveAxis)
+        {
+            lock (_lock)
+                _axisBindings[actionName] = PadAxis(device, positiveAxis, null);
+        }
+
+        /// <summary>Replaces an axis action with an axis pair from a specific pad.</summary>
+        public void BindAxis(string actionName, int device, GamepadAxis positiveAxis, GamepadAxis negativeAxis)
+        {
+            lock (_lock)
+                _axisBindings[actionName] = PadAxis(device, positiveAxis, negativeAxis);
+        }
+
         /// <summary>Appends a key pair to an axis action, keeping existing sources.</summary>
         public void AddAxis(string actionName, InputKey positiveKey, InputKey? negativeKey = null)
         {
@@ -202,6 +231,18 @@ namespace V12.Core.Input
                 binding.Positive.Add(new InputSource(positiveAxis));
                 if (negativeAxis.HasValue)
                     binding.Negative.Add(new InputSource(negativeAxis.Value));
+            }
+        }
+
+        /// <summary>Appends an axis from a specific pad to an axis action.</summary>
+        public void AddAxis(string actionName, int device, GamepadAxis positiveAxis, GamepadAxis? negativeAxis = null)
+        {
+            lock (_lock)
+            {
+                var binding = GetOrAddAxis(actionName);
+                binding.Positive.Add(new InputSource(positiveAxis, device));
+                if (negativeAxis.HasValue)
+                    binding.Negative.Add(new InputSource(negativeAxis.Value, device));
             }
         }
 
@@ -230,6 +271,13 @@ namespace V12.Core.Input
             BindAxis(actionName + "_Y", yAxis);
         }
 
+        /// <summary>Convenience: binds a 2D action to two axes from one pad.</summary>
+        public void BindVector2(string actionName, int device, GamepadAxis xAxis, GamepadAxis yAxis)
+        {
+            BindAxis(actionName + "_X", device, xAxis);
+            BindAxis(actionName + "_Y", device, yAxis);
+        }
+
         /// <summary>Replaces a button action with a name-based source.</summary>
         public void BindButton(string actionName, string inputName)
         {
@@ -251,6 +299,13 @@ namespace V12.Core.Input
                 _buttonBindings[actionName] = SingleButton(new InputSource(button));
         }
 
+        /// <summary>Replaces a button action with a button on one specific pad.</summary>
+        public void BindButton(string actionName, int device, GamepadButton button)
+        {
+            lock (_lock)
+                _buttonBindings[actionName] = SingleButton(new InputSource(button, device));
+        }
+
         /// <summary>Appends a key to a button action, keeping existing sources.</summary>
         public void AddButton(string actionName, InputKey key)
         {
@@ -265,6 +320,13 @@ namespace V12.Core.Input
                 GetOrAddButton(actionName).Sources.Add(new InputSource(button));
         }
 
+        /// <summary>Appends a button from a specific pad to a button action.</summary>
+        public void AddButton(string actionName, int device, GamepadButton button)
+        {
+            lock (_lock)
+                GetOrAddButton(actionName).Sources.Add(new InputSource(button, device));
+        }
+
         /// <summary>Appends a logical event name to a button action.</summary>
         public void AddButton(string actionName, string inputName)
         {
@@ -277,11 +339,22 @@ namespace V12.Core.Input
         /// <summary>Rebinds a button action to a single key.</summary>
         public void RebindButton(string actionName, InputKey key) => BindButton(actionName, key);
 
+        /// <summary>Rebinds a button action to a button on one specific pad.</summary>
+        public void RebindButton(string actionName, int device, GamepadButton button)
+            => BindButton(actionName, device, button);
+
         /// <summary>Rebinds an axis action to physical keys.</summary>
         public void RebindAxis(string actionName, InputKey positiveKey, InputKey? negativeKey = null)
         {
             if (negativeKey.HasValue) BindAxis(actionName, positiveKey, negativeKey.Value);
             else BindAxis(actionName, positiveKey);
+        }
+
+        /// <summary>Rebinds an axis action to axes from one specific pad.</summary>
+        public void RebindAxis(string actionName, int device, GamepadAxis positiveAxis, GamepadAxis? negativeAxis = null)
+        {
+            if (negativeAxis.HasValue) BindAxis(actionName, device, positiveAxis, negativeAxis.Value);
+            else BindAxis(actionName, device, positiveAxis);
         }
 
         /// <summary>Removes a button binding.</summary>
@@ -392,15 +465,24 @@ namespace V12.Core.Input
                     case InputEventType.Axis:
                         if (evt.PadAxis.HasValue)
                         {
-                            _padAxisValues[evt.PadAxis.Value] = evt.Value;
+                            _padAxisValues[(evt.Device, evt.PadAxis.Value)] = evt.Value;
+                            // Keep a device-agnostic value too, so existing
+                            // BindAxis(action, GamepadAxis) bindings behave like
+                            // one logical pad: the latest report wins.
+                            _padAxisValues[(AnyDevice, evt.PadAxis.Value)] = evt.Value;
                         }
                         else if (!string.IsNullOrEmpty(evt.Name))
                         {
-                            // Name axes are signed. The host publishes one value
-                            // per frame, so the latest value wins; clamping with
-                            // Max() would silently drop every negative direction
-                            // (left / back / up).
-                            _nameAxisValues[evt.Name] = evt.Value;
+                            // Name axes are signed. A stick publishes its value
+                            // once per frame, so the latest value wins. A delta
+                            // axis (mouse travel) may publish several times
+                            // between two map updates, and dropping all but the
+                            // last makes fast motion feel slow, so those add up.
+                            if (IsDeltaName(evt.Name))
+                                _nameAxisValues[evt.Name] =
+                                    _nameAxisValues.GetValueOrDefault(evt.Name) + evt.Value;
+                            else
+                                _nameAxisValues[evt.Name] = evt.Value;
                         }
                         break;
 
@@ -414,8 +496,9 @@ namespace V12.Core.Input
                         }
                         if (evt.PadButton.HasValue)
                         {
-                            _padHeld.Add(evt.PadButton.Value);
-                            _padDownPending.Add(evt.PadButton.Value);
+                            var padButton = (evt.Device, evt.PadButton.Value);
+                            _padHeld.Add(padButton);
+                            _padDownPending.Add(padButton);
                         }
                         if (!string.IsNullOrEmpty(evt.Name))
                         {
@@ -435,8 +518,9 @@ namespace V12.Core.Input
                         }
                         if (evt.PadButton.HasValue)
                         {
-                            _padHeld.Remove(evt.PadButton.Value);
-                            _padUpPending.Add(evt.PadButton.Value);
+                            var padButton = (evt.Device, evt.PadButton.Value);
+                            _padHeld.Remove(padButton);
+                            _padUpPending.Add(padButton);
                         }
                         if (!string.IsNullOrEmpty(evt.Name))
                         {
@@ -504,8 +588,27 @@ namespace V12.Core.Input
                         else if (source.IsPadButton)
                         {
                             var pad = source.PadButton.GetValueOrDefault();
-                            if (_padDownPending.Contains(pad)) pendingDown = true;
-                            if (_padUpPending.Contains(pad)) pendingUp = true;
+                            if (source.Device == AnyDevice)
+                            {
+                                foreach (var pending in _padDownPending)
+                                {
+                                    if (pending.Button != pad) continue;
+                                    pendingDown = true;
+                                    break;
+                                }
+
+                                foreach (var pending in _padUpPending)
+                                {
+                                    if (pending.Button != pad) continue;
+                                    pendingUp = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                if (_padDownPending.Contains((source.Device, pad))) pendingDown = true;
+                                if (_padUpPending.Contains((source.Device, pad))) pendingUp = true;
+                            }
                         }
                         else if (source.IsName)
                         {
@@ -550,9 +653,9 @@ namespace V12.Core.Input
             if (source.IsKey)
                 return _keyHeld.Contains(source.Key.GetValueOrDefault()) ? 1f : 0f;
             if (source.IsPadButton)
-                return _padHeld.Contains(source.PadButton.GetValueOrDefault()) ? 1f : 0f;
+                return PadButtonHeld(source.Device, source.PadButton.GetValueOrDefault()) ? 1f : 0f;
             if (source.IsPadAxis)
-                return _padAxisValues.GetValueOrDefault(source.PadAxis.GetValueOrDefault());
+                return PadAxisValue(source.Device, source.PadAxis.GetValueOrDefault());
             return _nameAxisValues.GetValueOrDefault(source.Name ?? string.Empty);
         }
 
@@ -561,11 +664,30 @@ namespace V12.Core.Input
             if (source.IsKey)
                 return _keyHeld.Contains(source.Key.GetValueOrDefault());
             if (source.IsPadButton)
-                return _padHeld.Contains(source.PadButton.GetValueOrDefault());
+                return PadButtonHeld(source.Device, source.PadButton.GetValueOrDefault());
             if (source.IsPadAxis)
-                return _padAxisValues.GetValueOrDefault(source.PadAxis.GetValueOrDefault()) > 0.5f;
+                return PadAxisValue(source.Device, source.PadAxis.GetValueOrDefault()) > 0.5f;
             return _nameHeld.Contains(source.Name ?? string.Empty);
         }
+
+        /// <summary>True when the button is held on the requested pad, or any pad
+        /// when <paramref name="device"/> is <see cref="AnyDevice"/>.</summary>
+        private bool PadButtonHeld(int device, GamepadButton button)
+        {
+            if (device != AnyDevice)
+                return _padHeld.Contains((device, button));
+
+            foreach (var held in _padHeld)
+                if (held.Button == button)
+                    return true;
+
+            return false;
+        }
+
+        /// <summary>Latest axis value for one pad, or the device-agnostic latest
+        /// value when <paramref name="device"/> is <see cref="AnyDevice"/>.</summary>
+        private float PadAxisValue(int device, GamepadAxis axis)
+            => _padAxisValues.GetValueOrDefault((device, axis));
 
         private AxisBinding GetOrAddAxis(string actionName)
         {
@@ -579,6 +701,25 @@ namespace V12.Core.Input
             if (!_buttonBindings.TryGetValue(actionName, out var binding))
                 _buttonBindings[actionName] = binding = new ButtonBinding();
             return binding;
+        }
+
+        private bool IsDeltaName(string name)
+        {
+            foreach (var binding in _axisBindings.Values)
+            {
+                if (!binding.Unclamped)
+                    continue;
+
+                foreach (var source in binding.Positive)
+                    if (string.Equals(source.Name, name, StringComparison.Ordinal))
+                        return true;
+
+                foreach (var source in binding.Negative)
+                    if (string.Equals(source.Name, name, StringComparison.Ordinal))
+                        return true;
+            }
+
+            return false;
         }
 
         private static AxisBinding NameAxis(string positive, string negative)
@@ -597,9 +738,12 @@ namespace V12.Core.Input
         }
 
         private static AxisBinding PadAxis(GamepadAxis positive, GamepadAxis? negative)
+            => PadAxis(AnyDevice, positive, negative);
+
+        private static AxisBinding PadAxis(int device, GamepadAxis positive, GamepadAxis? negative)
         {
-            var binding = new AxisBinding { Positive = { new InputSource(positive) } };
-            if (negative.HasValue) binding.Negative.Add(new InputSource(negative.Value));
+            var binding = new AxisBinding { Positive = { new InputSource(positive, device) } };
+            if (negative.HasValue) binding.Negative.Add(new InputSource(negative.Value, device));
             return binding;
         }
 

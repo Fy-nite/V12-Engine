@@ -22,6 +22,19 @@ namespace V12.Core.Interfaces.Physics
         bool Raycast(in Ray ray, out RaycastHit hit);
 
         /// <summary>
+        /// Cast a ray while ignoring one body. Vehicle wheel probes cast from a
+        /// mount that sits inside the chassis collider, so the chassis must be
+        /// excluded or the suspension sees its own body at zero distance.
+        /// <para>
+        /// The default forwards to <see cref="Raycast(in Ray, out RaycastHit)"/>,
+        /// so a backend that has no filtering keeps working; a backend that can
+        /// filter should override it.
+        /// </para>
+        /// </summary>
+        bool Raycast(in Ray ray, IPhysicsBody? ignore, out RaycastHit hit)
+            => Raycast(ray, out hit);
+
+        /// <summary>
         /// Advance the simulation by <paramref name="deltaTime"/>. The engine's
         /// fixed clock calls this with a constant step; backends should not use
         /// wall-clock time here.

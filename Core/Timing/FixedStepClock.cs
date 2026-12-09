@@ -115,6 +115,15 @@ namespace V12.Core.Timing
             LastStepCount = 1;
         }
 
+        /// <summary>Restore a snapshot's tick and simulated time.</summary>
+        public void Restore(long tick, double simulationTime)
+        {
+            Tick = Math.Max(0, tick);
+            _simulationTime = Math.Max(0d, simulationTime);
+            _accumulator = 0d;
+            LastStepCount = 0;
+        }
+
         /// <summary>Reset tick counters, accumulated time, and interpolation alpha.</summary>
         public void Reset()
         {

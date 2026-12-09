@@ -119,6 +119,14 @@ namespace V12.Core.Networking
         /// </summary>
         public Func<IWorldElement, bool>? CanSendElement { get; set; }
 
+        /// <summary>
+        /// Print a line for every batch this tracker sends. Off by default: a live
+        /// session sends once per tick, and those lines bury everything else in the
+        /// log. Set <c>V12_NET_DEBUG=1</c> (or this property) to see them.
+        /// </summary>
+        public static bool DebugLog { get; set; } =
+            Environment.GetEnvironmentVariable("V12_NET_DEBUG") == "1";
+
         private float _timeSinceLastSend = 0f;
 
         public DirtyTracker(NetworkCables? cables = null, string? senderUri = null)
@@ -461,11 +469,19 @@ namespace V12.Core.Networking
 
         private void OnComponentDirty(IComponent component)
         {
+            // A component applied from the network is not local state: queueing it
+            // would echo it straight back to the peer that authored it.
+            if (_suppressCapture) return;
             _dirtyComponents.TryAdd(component.Id, component);
         }
 
         private void OnElementDirty(IWorldElement element)
         {
+            // Same rule for a pose applied from the network. A client owns its
+            // avatar's transform; the host applying it must not re-queue it, or the
+            // owner receives its own stale pose back and re-sends it, halving the
+            // update rate and making the remote body step every other tick.
+            if (_suppressCapture) return;
             _dirtyElements.TryAdd(element, 0);
         }
 
@@ -675,7 +691,8 @@ namespace V12.Core.Networking
                     Message = AncientCompressor.Compress(dto)
                 });
 
-                Console.WriteLine($"[DirtyTracker] Sent world delta: {dto.Creates.Count} create(s), {dto.Deletes.Count} delete(s)");
+                if (DebugLog)
+                    Console.WriteLine($"[DirtyTracker] Sent world delta: {dto.Creates.Count} create(s), {dto.Deletes.Count} delete(s)");
             }
             catch (Exception ex)
             {
@@ -717,6 +734,7 @@ namespace V12.Core.Networking
                         Message = AncientCompressor.Compress(dto)
                     });
 
+                if (DebugLog)
                     Console.WriteLine($"[DirtyTracker] Sent {dto.ComponentIds.Count} component removal(s) for element {dto.ElementId}");
                 }
                 catch (Exception ex)
@@ -771,7 +789,8 @@ namespace V12.Core.Networking
                     Message = AncientCompressor.Compress(dto)
                 });
 
-                Console.WriteLine($"[DirtyTracker] Sent {components.Count} dirty component(s)");
+                if (DebugLog)
+                    Console.WriteLine($"[DirtyTracker] Sent {components.Count} dirty component(s)");
             }
             catch (Exception ex)
             {
@@ -811,6 +830,12 @@ namespace V12.Core.Networking
                 {
                     if (IsPlayerRigElement(e)) continue;
 
+                    // Only the simulating user authors an element's pose. On a host
+                    // that means host-owned elements: an element delegated to a
+                    // client is that client's to write, and sending a pose the host
+                    // merely applied loops it back to the owner.
+                    if (CanSendElement is not null && !CanSendElement(e)) continue;
+
                     dto.Elements.Add(new ElementUpdateDTO
                     {
                         Id          = e.Id,
@@ -835,7 +860,8 @@ namespace V12.Core.Networking
                     Message = AncientCompressor.Compress(dto)
                 });
 
-                Console.WriteLine($"[DirtyTracker] Sent {dto.Elements.Count} dirty element update(s)");
+                if (DebugLog)
+                    Console.WriteLine($"[DirtyTracker] Sent {dto.Elements.Count} dirty element update(s)");
             }
             catch (Exception ex)
             {

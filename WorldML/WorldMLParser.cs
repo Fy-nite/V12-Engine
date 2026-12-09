@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using V12.Core.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
@@ -47,6 +48,7 @@ namespace V12.WorldML
         }
         public IWorldElement Parse(string xml)
         {
+            using var _zone = V12Profiler.BeginZone("WorldML.Parse", V12Profiler.Colors.Engine);
 
             if (string.IsNullOrWhiteSpace(xml))
             {
@@ -357,7 +359,9 @@ namespace V12.WorldML
                     .SelectMany(a => SafeGetTypes(a))
                     .Where(t => typeof(IComponent).IsAssignableFrom(t) &&
                         (string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase)
-                         || string.Equals(t.FullName, typeName, StringComparison.OrdinalIgnoreCase)))
+                         || string.Equals(t.FullName, typeName, StringComparison.OrdinalIgnoreCase)
+                         || t.GetCustomAttributes<ComponentAliasAttribute>()
+                             .Any(a => string.Equals(a.Name, typeName, StringComparison.OrdinalIgnoreCase))))
                     .ToList();
 
                 compType = matches.FirstOrDefault();

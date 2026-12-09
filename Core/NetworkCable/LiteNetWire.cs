@@ -20,6 +20,22 @@ namespace V12.Core.NetworkCable
         public const byte UnreliableChannel = 1;
 
         /// <summary>
+        /// Channel 2: raw voice frames. These bypass <see cref="MessageDTO"/> entirely:
+        /// a 60 byte Opus frame does not deserve BSON, compression, or a queue hop.
+        /// Delivery is <see cref="DeliveryMethod.Sequenced"/>, so a late frame is
+        /// dropped instead of played into the wrong millisecond.
+        /// </summary>
+        public const byte VoiceChannel = 2;
+
+        /// <summary>
+        /// Channels the NetManager must enable. LiteNetLib 1.1 defaults
+        /// <c>ChannelsCount</c> to 1, and any send on a channel at or above the count
+        /// indexes past the channel array: reliable/unreliable/voice traffic would be
+        /// dropped (and voice throws). Three is the highest channel index plus one.
+        /// </summary>
+        public const byte ChannelCount = 3;
+
+        /// <summary>
         /// Pick the LiteNetLib delivery method and channel for a message type. Lifecycle
         /// messages (join/leave/archive/sync/delta/removal/rpc) must arrive exactly once
         /// and in order. Continuous state (WorldUpdate, element updates, PlayerSync,

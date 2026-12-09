@@ -13,6 +13,15 @@ namespace V12.Core.Core.Interfaces
         TRS LocalTransform { get; set; }
 
         /// <summary>
+        /// When false, render interpolation uses this element's exact local pose
+        /// and composes it with the exact parent world instead of blending the
+        /// last two fixed-step snapshots. Set it on a pose the host writes every
+        /// rendered frame (a tracked XR head or hand) so the rendered element is
+        /// not a fixed step or two behind the host camera. Defaults to true.
+        /// </summary>
+        bool InterpolateRenderPose { get => true; set { } }
+
+        /// <summary>
         /// Event raised when this world element or its components have changed and should be synchronized over the network.
         /// </summary>
         event Action<IWorldElement>? OnDirty;
@@ -74,6 +83,7 @@ namespace V12.Core.Core.Interfaces
         public void AddComponent(IComponent component)
         {
 
+            V12.Components.ComponentRules.EnsureExclusiveGroup(this, component);
             component.OnAttach(this);
             Components.Add(component);
             var tracker = GameRoot.Instance?.Registry.Get<DirtyTracker>("DirtyTracker");

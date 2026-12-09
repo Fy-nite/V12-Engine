@@ -2,6 +2,7 @@ using System;
 using V12.Core.Core.Interfaces;
 using V12.Core;
 using V12.Core.UI;
+using V12.Rendering;
 namespace V12.Components
 {
     public enum BackgroundMode { SolidColor, Skybox }
@@ -106,6 +107,81 @@ namespace V12.Components
             set { if (Math.Abs(_shadowOpacity - value) > 0.0001f) { _shadowOpacity = Clamp01(value); MarkDirty(); } }
         }
 
+        // ── Fog ──────────────────────────────────────────────────────────────
+
+        private FogMode _fogMode = FogMode.None;
+        private float _fogR = 0.8f, _fogG = 0.8f, _fogB = 0.8f;
+        private float _fogStart;
+        private float _fogEnd = 100f;
+        private float _fogDensity = 0.01f;
+        private float _fogSkyAffect;
+        private bool _volumetricFogEnabled;
+        private float _volumetricFogDensity = 0.01f;
+        private float _volumetricFogAnisotropy = 0.5f;
+        private float _volumetricFogLength = 64f;
+        private float _volumetricFogSkyAffect;
+
+        /// <summary>
+        /// Depth fog mode. Volumetric fog is controlled separately by
+        /// <see cref="VolumetricFogEnabled"/>.
+        /// </summary>
+        public FogMode FogMode
+        {
+            get => _fogMode;
+            set { if (_fogMode != value) { _fogMode = value; MarkDirty(); } }
+        }
+
+        public float FogR { get => _fogR; set { if (Math.Abs(_fogR - value) > 0.0001f) { _fogR = Clamp01(value); MarkDirty(); } } }
+        public float FogG { get => _fogG; set { if (Math.Abs(_fogG - value) > 0.0001f) { _fogG = Clamp01(value); MarkDirty(); } } }
+        public float FogB { get => _fogB; set { if (Math.Abs(_fogB - value) > 0.0001f) { _fogB = Clamp01(value); MarkDirty(); } } }
+
+        /// <summary>Start distance for <see cref="FogMode.Linear"/>.</summary>
+        public float FogStart { get => _fogStart; set { if (Math.Abs(_fogStart - value) > 0.0001f) { _fogStart = MathF.Max(0f, value); MarkDirty(); } } }
+
+        /// <summary>End distance for <see cref="FogMode.Linear"/>.</summary>
+        public float FogEnd { get => _fogEnd; set { if (Math.Abs(_fogEnd - value) > 0.0001f) { _fogEnd = MathF.Max(0f, value); MarkDirty(); } } }
+
+        /// <summary>Depth-fog density. Exponential modes use this as their falloff constant.</summary>
+        public float FogDensity { get => _fogDensity; set { if (Math.Abs(_fogDensity - value) > 0.0001f) { _fogDensity = MathF.Max(0f, value); MarkDirty(); } } }
+
+        /// <summary>How much the sky is affected by depth fog, 0..1.</summary>
+        public float FogSkyAffect { get => _fogSkyAffect; set { if (Math.Abs(_fogSkyAffect - value) > 0.0001f) { _fogSkyAffect = Clamp01(value); MarkDirty(); } } }
+
+        /// <summary>Enables Godot (or another backend's) screen-space volumetric fog.</summary>
+        public bool VolumetricFogEnabled
+        {
+            get => _volumetricFogEnabled;
+            set { if (_volumetricFogEnabled != value) { _volumetricFogEnabled = value; MarkDirty(); } }
+        }
+
+        /// <summary>Volumetric fog scattering density.</summary>
+        public float VolumetricFogDensity
+        {
+            get => _volumetricFogDensity;
+            set { if (Math.Abs(_volumetricFogDensity - value) > 0.0001f) { _volumetricFogDensity = MathF.Max(0f, value); MarkDirty(); } }
+        }
+
+        /// <summary>Forward/backward scattering bias, -1..1. Positive values glow around lights.</summary>
+        public float VolumetricFogAnisotropy
+        {
+            get => _volumetricFogAnisotropy;
+            set { if (Math.Abs(_volumetricFogAnisotropy - value) > 0.0001f) { _volumetricFogAnisotropy = Math.Clamp(value, -1f, 1f); MarkDirty(); } }
+        }
+
+        /// <summary>Maximum world-space distance the volumetric fog raymarches.</summary>
+        public float VolumetricFogLength
+        {
+            get => _volumetricFogLength;
+            set { if (Math.Abs(_volumetricFogLength - value) > 0.0001f) { _volumetricFogLength = MathF.Max(0.01f, value); MarkDirty(); } }
+        }
+
+        /// <summary>How much sky light is injected into the volumetric fog, 0..1.</summary>
+        public float VolumetricFogSkyAffect
+        {
+            get => _volumetricFogSkyAffect;
+            set { if (Math.Abs(_volumetricFogSkyAffect - value) > 0.0001f) { _volumetricFogSkyAffect = Clamp01(value); MarkDirty(); } }
+        }
+
         public EnvironmentComponent() { }
 
         public EnvironmentComponent(BackgroundMode mode, float skyR, float skyG, float skyB)
@@ -133,6 +209,21 @@ namespace V12.Components
             inspector.Float("Bias", () => ShadowBias, v => ShadowBias = v);
             inspector.Float("Normal Bias", () => ShadowNormalBias, v => ShadowNormalBias = v);
             inspector.Float("Opacity", () => ShadowOpacity, v => ShadowOpacity = v);
+            inspector.Section("Fog");
+            inspector.Enum("Mode", () => FogMode, v => FogMode = v);
+            inspector.Float("Fog Red", () => FogR, v => FogR = v);
+            inspector.Float("Fog Green", () => FogG, v => FogG = v);
+            inspector.Float("Fog Blue", () => FogB, v => FogB = v);
+            inspector.Float("Start", () => FogStart, v => FogStart = v);
+            inspector.Float("End", () => FogEnd, v => FogEnd = v);
+            inspector.Float("Density", () => FogDensity, v => FogDensity = v);
+            inspector.Float("Sky Affect", () => FogSkyAffect, v => FogSkyAffect = v);
+            inspector.Section("Volumetric Fog");
+            inspector.Bool("Enabled", () => VolumetricFogEnabled, v => VolumetricFogEnabled = v);
+            inspector.Float("Density", () => VolumetricFogDensity, v => VolumetricFogDensity = v);
+            inspector.Float("Anisotropy", () => VolumetricFogAnisotropy, v => VolumetricFogAnisotropy = v);
+            inspector.Float("Length", () => VolumetricFogLength, v => VolumetricFogLength = v);
+            inspector.Float("Sky Affect", () => VolumetricFogSkyAffect, v => VolumetricFogSkyAffect = v);
         }
 
         public override IWorldElement BuildUI()

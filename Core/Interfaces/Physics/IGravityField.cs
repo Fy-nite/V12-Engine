@@ -24,16 +24,26 @@ namespace V12.Core.Interfaces.Physics
         /// </summary>
         public readonly float SphereOfInfluence;
 
+        /// <summary>World-space acceleration of an on-rails source's frame. A
+        /// scripted planet still accelerates (a circular track needs the
+        /// primary's centripetal pull), but the physics backend does not
+        /// integrate kinematic bodies. Add this to the local frame so a ship
+        /// inside the frame follows the planet instead of drifting away from it.
+        /// Zero for freely falling or fixed sources.</summary>
+        public readonly Vector3 FrameAcceleration;
+
         public GravitySource(
             Vector3 position,
             float mu,
             float surfaceRadius = 0f,
-            float sphereOfInfluence = 0f)
+            float sphereOfInfluence = 0f,
+            Vector3 frameAcceleration = default)
         {
             Position = position;
             Mu = mu;
             SurfaceRadius = surfaceRadius;
             SphereOfInfluence = sphereOfInfluence;
+            FrameAcceleration = frameAcceleration;
         }
 
         /// <summary>Acceleration this source produces at a world position.</summary>
@@ -105,30 +115,15 @@ namespace V12.Core.Interfaces.Physics
 
             if (patchedIndex >= 0)
             {
-                // A body on rails accelerates with its primary, but the physics
-                // engine only integrates the ship. Add the primary's pull at the
-                // ship minus its pull at the local body centre: the uniform part
-                // cancels the frame acceleration and the remainder is the real
-                // third-body tidal term. Only ancestors (roots, or frames larger
-                // than this one) contribute; siblings and children do not drive
-                // the local frame.
+                // A patched conic is a two-body problem inside the local frame.
+                // Only the local body's gravity acts, plus that body's own
+                // frame acceleration when it is moved on rails. Ancestor tidal
+                // gradients are intentionally not added: the projected orbit,
+                // reset speed and telemetry all use the local mu, so including
+                // a large third-body term here would make the drawn conic and
+                // the real trajectory disagree.
                 var local = sources[patchedIndex];
-                var localAcceleration = local.AccelerationAt(position);
-                for (int i = 0; i < sources.Length; i++)
-                {
-                    if (i == patchedIndex || sources[i].Mu <= 0f)
-                        continue;
-
-                    float otherSoi = sources[i].SphereOfInfluence;
-                    bool ancestor = otherSoi <= 0f || otherSoi > local.SphereOfInfluence;
-                    if (!ancestor)
-                        continue;
-
-                    localAcceleration += sources[i].AccelerationAt(position)
-                                       - sources[i].AccelerationAt(local.Position);
-                }
-
-                return localAcceleration;
+                return local.AccelerationAt(position) + local.FrameAcceleration;
             }
 
             var acceleration = Vector3.Zero;

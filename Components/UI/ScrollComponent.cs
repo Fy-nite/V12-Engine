@@ -19,5 +19,17 @@ public class ScrollComponent : ComponentBase
     public bool Vertical { get; set; } = true;
     public bool Horizontal { get; set; }
 
+    /// <summary>Total rows in the scrolled content, and how many fit the
+    /// viewport. Backends use these to draw a proportional scrollbar.</summary>
+    public int ScrollItems { get; set; }
+    public int ScrollVisible { get; set; }
+    public int ScrollOffset { get; set; }
+    public bool ShowScrollBar { get; set; }
+
+    /// <summary>Wheel delta callback (logical units, positive = down). Hosts use
+    /// it to move their own content offset; the backend only clips.</summary>
+    [MongoDB.Bson.Serialization.Attributes.BsonIgnore]
+    public System.Action<float>? OnScroll { get; set; }
+
     public override IWorldElement BuildUI() => new Element();
 }

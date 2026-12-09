@@ -1,5 +1,7 @@
+using System.Collections.Generic;
 using V12.Core;
 using V12.Core.Core.Interfaces;
+using V12.Core.Persistence;
 
 namespace V12.Components.UI
 {
@@ -11,7 +13,7 @@ namespace V12.Components.UI
     /// <see cref="V12.Components.RenderViewComponent"/> that feeds the surface.
     /// </summary>
     [ComponentEntry("UI", "Viewport", SingleInstance = true, SortOrder = 25, Icon = "window-maximize")]
-    public class ViewportComponent : ComponentBase
+    public class ViewportComponent : ComponentBase, IRemapElementIds
     {
         public override string Name => "Viewport";
         public override string Description => "Displays a render view inside UI";
@@ -28,6 +30,12 @@ namespace V12.Components.UI
 
         /// <summary>False stops laying out and drawing the surface.</summary>
         public bool IsActive { get; set; } = true;
+
+        public void RemapElementIds(IReadOnlyDictionary<long, long> map)
+        {
+            if (ViewId != 0 && map.TryGetValue(ViewId, out long view))
+                ViewId = view;
+        }
 
         public override IWorldElement BuildUI()
         {

@@ -14,8 +14,41 @@ namespace V12.Core.Rendering;
 /// </summary>
 internal sealed class PaperUiDrawBuilder
 {
+    private sealed class UiMeshState
+    {
+        public int Hash;
+        public MeshHandle Handle;
+    }
+
+    private sealed class UiMaterialState
+    {
+        public int Hash;
+        public MaterialHandle Handle;
+    }
+
     private readonly RendererResourceCache _resources;
-    private long _uiVersion;
+    private readonly Dictionary<(long ViewId, int DrawIndex), UiMeshState> _meshCache = new();
+    private readonly Dictionary<(long ViewId, int DrawIndex, string Uri), UiMaterialState> _materialCache = new();
+    private readonly HashSet<int> _activeDraws = new();
+    private readonly List<int> _removeDraws = new();
+    private readonly List<(long ViewId, int DrawIndex, string Uri)> _removeMaterials = new();
+
+    // Memo of the last Append result, keyed by PaperFrame identity. Paper
+    // allocates a fresh PaperFrame per layout, so the same instance means
+    // the same UI: re-adding the cached view/items (and touching their
+    // handles so the resource cache does not retire them) is exact, and
+    // skips the per-mesh hash walk that otherwise runs on every submitted
+    // frame however large the UI is.
+    private PaperFrame? _memoFrame;
+    private int _memoWidth;
+    private int _memoHeight;
+    private RenderTargetHandle? _memoTarget;
+    private Vector4 _memoClear;
+    private long _memoShapeVersion;
+    private long _memoTextVersion;
+    private RenderView _memoView;
+    private readonly List<DrawItem> _memoItems = new();
+    private bool _memoValid;
 
     /// <summary>
     /// The 1x1 white texture every untextured UI draw falls back to. The GPU
@@ -54,15 +87,53 @@ internal sealed class PaperUiDrawBuilder
     public void Append(UiFrameContext context, RenderTargetHandle? target, RenderFrameBuilder builder)
     {
         var frame = context.Screen;
-        int width = Math.Max(1, context.Width > 0 ? context.Width : frame.Width);
-        int height = Math.Max(1, context.Height > 0 ? context.Height : frame.Height);
-        long version = ++_uiVersion;
+        int width = Math.Max(1, context.PixelWidth > 0 ? context.PixelWidth
+            : context.Width > 0 ? context.Width : frame.Width);
+        int height = Math.Max(1, context.PixelHeight > 0 ? context.PixelHeight
+            : context.Height > 0 ? context.Height : frame.Height);
+        long viewId = RenderViewIds.ScreenUi;
+        _activeDraws.Clear();
+
+        // Default is a transparent overlay over the 3D scene. A tool that owns
+        // the whole screen (the editor) registers an opaque backdrop so the UI
+        // target itself carries the graphite surface.
+        var backdrop = V12.Core.GameRoot.Instance?.Registry.Get<V12.Core.UI.Paper.IUiBackdrop>();
+        var uiClear = backdrop is { Enabled: true }
+            ? new Vector4(backdrop.Color.X, backdrop.Color.Y, backdrop.Color.Z, 1f)
+            : new Vector4(0f, 0f, 0f, 0f);
+
+        string shapeUri = string.IsNullOrWhiteSpace(frame.ShapeShaderUri)
+            ? "shader://v12.paper/paper"
+            : frame.ShapeShaderUri;
+        string textUri = string.IsNullOrWhiteSpace(frame.TextShaderUri)
+            ? "shader://v12.paper/text"
+            : frame.TextShaderUri;
+        bool shapeOk = ShaderAssetRegistry.Instance.TryResolve(shapeUri, out _, out long shapeVersion);
+        bool textOk = ShaderAssetRegistry.Instance.TryResolve(textUri, out _, out long textVersion);
+
+        if (shapeOk && textOk
+            && _memoValid
+            && ReferenceEquals(frame, _memoFrame)
+            && width == _memoWidth && height == _memoHeight
+            && Equals(target, _memoTarget)
+            && uiClear == _memoClear
+            && shapeVersion == _memoShapeVersion && textVersion == _memoTextVersion)
+        {
+            builder.Views.Add(_memoView);
+            foreach (var item in _memoItems)
+            {
+                _resources.TouchMesh(item.Mesh);
+                _resources.TouchMaterial(item.Material);
+                builder.Items.Add(item);
+            }
+            return;
+        }
 
         // No camera: the ortho matrices carry placement. Drawn last so it
         // composites over every scene view.
-        builder.Views.Add(new RenderView
+        var view = new RenderView
         {
-            Id = RenderViewIds.ScreenUi,
+            Id = viewId,
             ViewportId = 0,
             WorldId = Guid.Empty,
             CameraElementId = 0,
@@ -76,22 +147,22 @@ internal sealed class PaperUiDrawBuilder
                 0f,
                 height),
             Viewport = new ViewportRect(0f, 0f, width, height),
-            Clear = new ClearSettings(ClearMode.Color, new Vector4(0f, 0f, 0f, 0f)),
+            Clear = new ClearSettings(ClearMode.Color, uiClear),
             Target = target,
             LayerMask = RenderLayers.Ui,
             Eye = StereoEye.None,
             Priority = int.MaxValue,
-        });
+        };
+        builder.Views.Add(view);
 
         if (frame.Meshes.Count == 0)
+        {
+            RemoveStale(viewId, _activeDraws);
+            StoreMemo(frame, width, height, target, uiClear, shapeVersion, textVersion, view, builder.Items.Count, builder);
             return;
+        }
 
-        string shapeUri = string.IsNullOrWhiteSpace(frame.ShapeShaderUri)
-            ? "shader://v12.paper/paper"
-            : frame.ShapeShaderUri;
-        string textUri = string.IsNullOrWhiteSpace(frame.TextShaderUri)
-            ? "shader://v12.paper/text"
-            : frame.TextShaderUri;
+        int itemStart = builder.Items.Count;
 
         for (int i = 0; i < frame.Meshes.Count; i++)
         {
@@ -104,37 +175,58 @@ internal sealed class PaperUiDrawBuilder
                 continue;
 
             var shader = _resources.GetOrCreateShader("shader:" + uri, program, shaderVersion);
-            var uiMesh = BuildMesh(mesh, width, height, version, i, RenderViewIds.ScreenUi);
+            var uiMesh = BuildOrReuseMesh(mesh, width, height, viewId, i);
             if (uiMesh is null)
                 continue;
 
-            var parameters = BuildParameters(mesh, frame, program.Reflection);
-            var textures = BuildTextures(mesh, program.Reflection);
+            int materialHash = ComputeMaterialHash(mesh, frame, uri, shaderVersion);
+            var materialKey = (viewId, i, uri);
+            if (!_materialCache.TryGetValue(materialKey, out var materialState) ||
+                materialState.Hash != materialHash ||
+                !_resources.IsMaterialValid(materialState.Handle))
+            {
+                var parameters = BuildParameters(mesh, frame, program.Reflection);
+                var textures = BuildTextures(mesh, program.Reflection);
 
-            var desc = new MaterialDesc(
-                Blend: BlendMode.Alpha,
-                Cull: CullMode.None,
-                DepthTest: false,
-                DepthWrite: false,
-                Lit: false,
-                CastShadows: false,
-                ReceiveShadows: false,
-                Parameters: parameters,
-                Textures: textures);
+                var desc = new MaterialDesc(
+                    Blend: BlendMode.Alpha,
+                    Cull: CullMode.None,
+                    DepthTest: false,
+                    DepthWrite: false,
+                    Lit: false,
+                    CastShadows: false,
+                    ReceiveShadows: false,
+                    Parameters: parameters,
+                    Textures: textures);
 
-            var material = _resources.GetOrCreateMaterial(
-                $"ui-mat:{RenderViewIds.ScreenUi}:{i}:{uri}",
-                shader,
-                desc,
-                version);
+                var material = _resources.GetOrCreateMaterial(
+                    $"ui-mat:{viewId}:{i}:{uri}",
+                    shader,
+                    desc,
+                    materialHash);
 
+                materialState = new UiMaterialState
+                {
+                    Hash = materialHash,
+                    Handle = material,
+                };
+                _materialCache[materialKey] = materialState;
+            }
+            else
+            {
+                // The draw builder holds the handle across frames, so keep the
+                // resource cache aware of it without rebuilding the descriptor.
+                _resources.TouchMaterial(materialState.Handle);
+            }
+
+            _activeDraws.Add(i);
             builder.Items.Add(new DrawItem
             {
                 ElementId = 0,
                 WorldId = Guid.Empty,
-                ViewId = RenderViewIds.ScreenUi,
+                ViewId = viewId,
                 Mesh = uiMesh.Value,
-                Material = material,
+                Material = materialState.Handle,
                 World = Matrix4x4.Identity,
                 Clip = ClipRect.None,
                 SortKey = (uint)i,
@@ -143,6 +235,35 @@ internal sealed class PaperUiDrawBuilder
                 OverridesIndex = -1,
             });
         }
+
+        RemoveStale(viewId, _activeDraws);
+        StoreMemo(frame, width, height, target, uiClear, shapeVersion, textVersion, view, itemStart, builder);
+    }
+
+    private void StoreMemo(
+        PaperFrame frame,
+        int width,
+        int height,
+        RenderTargetHandle? target,
+        Vector4 clear,
+        long shapeVersion,
+        long textVersion,
+        RenderView view,
+        int itemStart,
+        RenderFrameBuilder builder)
+    {
+        _memoFrame = frame;
+        _memoWidth = width;
+        _memoHeight = height;
+        _memoTarget = target;
+        _memoClear = clear;
+        _memoShapeVersion = shapeVersion;
+        _memoTextVersion = textVersion;
+        _memoView = view;
+        _memoItems.Clear();
+        if (builder.Items.Count > itemStart)
+            _memoItems.AddRange(builder.Items.GetRange(itemStart, builder.Items.Count - itemStart));
+        _memoValid = true;
     }
 
     /// <summary>
@@ -158,12 +279,17 @@ internal sealed class PaperUiDrawBuilder
         uint sortBase,
         RenderFrameBuilder builder)
     {
+        long viewId = canvasId;
+        _activeDraws.Clear();
+
         if (frame.Meshes.Count == 0)
+        {
+            RemoveStale(viewId, _activeDraws);
             return;
+        }
 
         int width = Math.Max(1, canvas.PixelWidth);
         int height = Math.Max(1, canvas.PixelHeight);
-        long version = ++_uiVersion;
 
         // Pixel space -> canvas metres -> element placement (row-vector order).
         float metresPerPixelX = canvas.WidthMetres / width;
@@ -208,32 +334,51 @@ internal sealed class PaperUiDrawBuilder
                 continue;
 
             var shader = _resources.GetOrCreateShader("shader:" + uri, program, shaderVersion);
-            var uiMesh = BuildMesh(mesh, width, height, version, i, canvasId);
+            var uiMesh = BuildOrReuseMesh(mesh, width, height, viewId, i);
             if (uiMesh is null)
                 continue;
 
-            var parameters = BuildParameters(mesh, shaderFrame, program.Reflection);
-            var textures = BuildTextures(mesh, program.Reflection);
+            int materialHash = ComputeMaterialHash(mesh, shaderFrame, uri, shaderVersion);
+            var materialKey = (viewId, i, uri);
+            if (!_materialCache.TryGetValue(materialKey, out var materialState) ||
+                materialState.Hash != materialHash ||
+                !_resources.IsMaterialValid(materialState.Handle))
+            {
+                var parameters = BuildParameters(mesh, shaderFrame, program.Reflection);
+                var textures = BuildTextures(mesh, program.Reflection);
 
-            var desc = new MaterialDesc(
-                Blend: BlendMode.Alpha,
-                Cull: CullMode.None,
-                // Depth-test against the scene so a wall in front hides the
-                // canvas, but never write depth: UI layers are painter ordered.
-                DepthTest: true,
-                DepthWrite: false,
-                Lit: false,
-                CastShadows: false,
-                ReceiveShadows: false,
-                Parameters: parameters,
-                Textures: textures);
+                var desc = new MaterialDesc(
+                    Blend: BlendMode.Alpha,
+                    Cull: CullMode.None,
+                    // Depth-test against the scene so a wall in front hides the
+                    // canvas, but never write depth: UI layers are painter ordered.
+                    DepthTest: true,
+                    DepthWrite: false,
+                    Lit: false,
+                    CastShadows: false,
+                    ReceiveShadows: false,
+                    Parameters: parameters,
+                    Textures: textures);
 
-            var material = _resources.GetOrCreateMaterial(
-                $"ui-mat:w{canvasId}:{i}:{uri}",
-                shader,
-                desc,
-                version);
+                var material = _resources.GetOrCreateMaterial(
+                    $"ui-mat:w{viewId}:{i}:{uri}",
+                    shader,
+                    desc,
+                    materialHash);
 
+                materialState = new UiMaterialState
+                {
+                    Hash = materialHash,
+                    Handle = material,
+                };
+                _materialCache[materialKey] = materialState;
+            }
+            else
+            {
+                _resources.TouchMaterial(materialState.Handle);
+            }
+
+            _activeDraws.Add(i);
             builder.Items.Add(new DrawItem
             {
                 ElementId = canvas.ElementId,
@@ -241,7 +386,7 @@ internal sealed class PaperUiDrawBuilder
                 // Scene item: renders in every view whose world/layer matches.
                 ViewId = 0,
                 Mesh = uiMesh.Value,
-                Material = material,
+                Material = materialState.Handle,
                 World = canvasToWorld,
                 Clip = ClipRect.None,
                 SortKey = sortBase + (uint)i,
@@ -250,6 +395,141 @@ internal sealed class PaperUiDrawBuilder
                 OverridesIndex = -1,
             });
         }
+
+        RemoveStale(viewId, _activeDraws);
+    }
+
+    private MeshHandle? BuildOrReuseMesh(
+        PaperMesh mesh,
+        int width,
+        int height,
+        long viewId,
+        int drawIndex)
+    {
+        int hash = ComputeMeshHash(mesh, width, height, drawIndex);
+        var key = (viewId, drawIndex);
+
+        if (_meshCache.TryGetValue(key, out var state) &&
+            state.Hash == hash &&
+            _resources.IsMeshValid(state.Handle))
+        {
+            _resources.TouchMesh(state.Handle);
+            return state.Handle;
+        }
+
+        var handle = BuildMesh(mesh, width, height, hash, drawIndex, viewId);
+        if (handle is null)
+        {
+            _meshCache.Remove(key);
+            return null;
+        }
+
+        _meshCache[key] = new UiMeshState
+        {
+            Hash = hash,
+            Handle = handle.Value,
+        };
+        return handle;
+    }
+
+    /// <summary>
+    /// Hashes only the vertices the draw call actually references. The Paper
+    /// capture shares one vertex buffer across every draw call, so hashing the
+    /// whole buffer per batch would multiply the work. A stable hash lets a
+    /// static HUD reuse its GPU mesh instead of rebuilding and re-uploading it
+    /// every frame.
+    /// </summary>
+    private static int ComputeMeshHash(PaperMesh mesh, int width, int height, int drawIndex)
+    {
+        var hash = new HashCode();
+        hash.Add(width);
+        hash.Add(height);
+        hash.Add(drawIndex);
+
+        var indices = mesh.Indices;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            uint raw = indices[i];
+            hash.Add(raw);
+
+            int vertex = (int)raw;
+            if (vertex < 0 || vertex >= mesh.Positions.Length)
+                continue;
+
+            hash.Add(mesh.Positions[vertex]);
+            if (vertex < mesh.UVs.Length)
+                hash.Add(mesh.UVs[vertex]);
+            if (vertex < mesh.Colors.Length)
+                hash.Add(mesh.Colors[vertex]);
+        }
+
+        return hash.ToHashCode();
+    }
+
+    /// <summary>
+    /// Hashes every CPU-side value that feeds a UI material. Two frames that
+    /// produce the same batch reuse the same material instead of rebuilding its
+    /// parameter array, texture bindings and descriptor.
+    /// </summary>
+    private static int ComputeMaterialHash(
+        PaperMesh mesh,
+        PaperFrame frame,
+        string uri,
+        long shaderVersion)
+    {
+        var hash = new HashCode();
+        hash.Add(uri);
+        hash.Add(shaderVersion);
+        hash.Add(mesh.IsText);
+        hash.Add(mesh.Texture);
+        hash.Add(mesh.FontAtlas);
+        hash.Add(mesh.TextureId);
+        hash.Add(mesh.FontAtlasId);
+        hash.Add(mesh.TextureVersion);
+        hash.Add(mesh.FontAtlasVersion);
+        hash.Add(frame.Width);
+        hash.Add(frame.Height);
+
+        hash.Add(mesh.Brush.Type);
+        hash.Add(mesh.Brush.Color1);
+        hash.Add(mesh.Brush.Color2);
+        hash.Add(mesh.Brush.Point1);
+        hash.Add(mesh.Brush.Point2);
+        hash.Add(mesh.Brush.CornerRadii);
+        hash.Add(mesh.Brush.Feather);
+
+        hash.Add(mesh.ScissorTransform);
+        hash.Add(mesh.ScissorTranslation);
+        hash.Add(mesh.ScissorExt);
+        hash.Add(mesh.BrushTransform);
+        hash.Add(mesh.BrushTranslation);
+        hash.Add(mesh.TextureTransform);
+        hash.Add(mesh.TextureTranslation);
+        hash.Add(mesh.AtlasTexelSize);
+        hash.Add(mesh.SdfPxRange);
+
+        return hash.ToHashCode();
+    }
+
+    private void RemoveStale(long viewId, HashSet<int> active)
+    {
+        _removeDraws.Clear();
+        foreach (var key in _meshCache.Keys)
+        {
+            if (key.ViewId == viewId && !active.Contains(key.DrawIndex))
+                _removeDraws.Add(key.DrawIndex);
+        }
+        foreach (int index in _removeDraws)
+            _meshCache.Remove((viewId, index));
+
+        _removeMaterials.Clear();
+        foreach (var key in _materialCache.Keys)
+        {
+            if (key.ViewId == viewId && !active.Contains(key.DrawIndex))
+                _removeMaterials.Add(key);
+        }
+        foreach (var key in _removeMaterials)
+            _materialCache.Remove(key);
     }
 
     private MeshHandle? BuildMesh(

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Drawing;
 using System.Reflection;
@@ -34,7 +35,7 @@ namespace V12.Core
     /// <summary>
     /// The GameRoot class serves as the central entry point for the game, managing the overall game state and coordinating interactions between various components and systems. It is responsible for initializing the game world, handling game logic, and facilitating communication between different parts of the game architecture. The GameRoot class may also manage resources, handle user input, and oversee the main game loop to ensure smooth gameplay.
     /// </summary>
-    public class GameRoot
+    public partial class GameRoot : IRenderFrameSource
     {
         /// <summary>
         /// Raised when a NetworkClient instance is registered via SetupNetworking.
@@ -65,6 +66,7 @@ namespace V12.Core
         {
             var config = new LoggerConfiguration()
                 .MinimumLevel.Is(minimumLevel)
+                .WriteTo.Sink(V12.Core.Diagnostics.RecentLogSink.Instance)
                 .WriteTo.Console(
                     outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}");
 
@@ -99,6 +101,18 @@ namespace V12.Core
         /// </summary>
         public RegistryController Registry { get; } = new RegistryController("GameRoot");
 
+        /// <summary>User-owned render textures (CPU-writable and/or camera targets),
+        /// resolvable by name from views and materials.</summary>
+        public RenderTextureRegistry RenderTextures { get; } = new();
+
+        private readonly HashSet<string> _warnedRenderTextures = new(StringComparer.OrdinalIgnoreCase);
+
+        private void WarnMissingRenderTexture(string name)
+        {
+            if (_warnedRenderTextures.Add(name))
+                Log?.Warning("[GameRoot] No render texture named '{Name}' is registered.", name);
+        }
+
         /// <summary>Loader responsible for discovering and managing game paks.</summary>
         public GamepackLoader Gamepaks { get; } = new GamepackLoader();
 
@@ -124,7 +138,7 @@ namespace V12.Core
         public NetworkCables Cables { get; } = new NetworkCables();
 
         /// <summary>
-        /// Elements that persist across all worlds — never touched by WorldSync.
+        /// Elements that persist across all worlds â€” never touched by WorldSync.
         /// The Player and PlayerCamera3D live here so world switches don't lose them.
         /// </summary>
         public World PersistentWorld { get; } = new World("__Persistent__");
@@ -179,6 +193,43 @@ namespace V12.Core
         /// <summary>Total simulated time. Advances only when a fixed step runs.</summary>
         public double SimulationTime => Simulation.SimulationTime;
 
+        /// <summary>Wall time of the last whole <see cref="V12Tick"/> call.</summary>
+        public double LastTickMilliseconds { get; private set; }
+
+        /// <summary>Wall time of the last <see cref="Update"/> call.</summary>
+        public double LastUpdateMilliseconds { get; private set; }
+
+        /// <summary>Wall time of the last <see cref="FixedUpdate"/> step. Includes
+        /// world, physics, audio and gameplay systems, not render submission.</summary>
+        public double LastFixedUpdateMilliseconds { get; private set; }
+
+        /// <summary>Smoothed fixed-step wall time. Useful for a live performance panel.</summary>
+        public double AverageFixedUpdateMilliseconds { get; private set; }
+
+        private int _pendingFixedSteps;
+
+        /// <summary>
+        /// Ask the next host update to run exactly <paramref name="count"/> fixed
+        /// steps. This is how debugging tools implement "advance 10 ticks";
+        /// the request is consumed on the host thread, never stepped from the
+        /// caller.
+        /// </summary>
+        public void RequestFixedSteps(int count)
+        {
+            if (count <= 0) return;
+            Interlocked.Add(ref _pendingFixedSteps, Math.Min(count, 10_000));
+        }
+
+        /// <summary>Engine-side metrics. Hosts add frame/GPU/draw-call metrics through
+        /// an optional <see cref="V12.Core.Diagnostics.IPerformanceStats"/> service.</summary>
+        public V12.Core.Diagnostics.PerformanceStatsSnapshot CaptureEnginePerformance()
+            => new(
+                UpdateMs: LastUpdateMilliseconds,
+                FixedUpdateMs: AverageFixedUpdateMilliseconds,
+                ManagedBytes: GC.GetTotalMemory(forceFullCollection: false),
+                Renderer: RenderPipeline?.GetType().Name ?? "headless",
+                Tick: SimulationTick);
+
         /// <summary>Raised after every fixed simulation step, after worlds and
         /// registry services have updated.</summary>
         public event Action<float>? OnFixedUpdate;
@@ -211,7 +262,20 @@ namespace V12.Core
         public V12.Rendering.IMouseCapture? MouseCapture =>
             Registry.Get<V12.Rendering.IMouseCapture>();
 
-        // ── ECS-style query API ───────────────────────────────────────────────
+        /// <summary>Host window chrome and size, when the host registers it.</summary>
+        public IWindowService? Window => Registry.Get<IWindowService>();
+
+        /// <summary>Renderer counters and screen size, when the backend reports them.</summary>
+        public IRendererStatus? RendererStatus => Registry.Get<IRendererStatus>();
+
+        /// <summary>Renderer-neutral FPS and vsync controls, when the host provides them.</summary>
+        public IPerformanceSettings? PerformanceSettings => Registry.Get<IPerformanceSettings>();
+
+        /// <summary>How the UI design surface is mapped into the window, when the host provides it.</summary>
+        public V12.Rendering.IUiPresentation? UiPresentation =>
+            Registry.Get<V12.Rendering.IUiPresentation>();
+
+        // â”€â”€ ECS-style query API â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
         /// <summary>
         /// The simulated set. This keeps the old meaning of ActiveWorlds: systems
@@ -418,15 +482,14 @@ namespace V12.Core
         // Core-managed desktop dashboard (frontend-agnostic)
         private IDashboard? _dashboard;
         private IInputHandler? _dashboardHandler;
-        public IRenderer renderer;
-
         /// <summary>
-        /// Optional UI renderer backend, registered under "IUIRenderer" and resolved in
-        /// <see cref="Initialize"/>. When present, <see cref="V12Tick"/> hands it a captured
-        /// <see cref="UIFrame"/> (screen-space canvases + widgets) on dirty frames — the
-        /// renderer does not scout the world tree for UI.
+        /// Host-supplied presentation step. <see cref="V12Tick"/> runs the
+        /// simulation, then calls this exactly once per rendered frame. The
+        /// engine owns no renderer and has no packet/UI feed of its own; a host
+        /// that wants frames assigns a pipeline (NovaV2 does, and a snapshot
+        /// backend such as TwoDog can too). Null means simulation only.
         /// </summary>
-        public IUIRenderer? uiRenderer;
+        public IRenderFramePipeline? RenderPipeline { get; set; }
 
         /// <summary>
         /// Set to true whenever a world element or component changes in a way
@@ -435,9 +498,22 @@ namespace V12.Core
         /// </summary>
         private bool _renderDirty = true;
 
+        /// <summary>
+        /// Set when something that affects the captured UI model changed. This is
+        /// deliberately separate from <see cref="_renderDirty"/>: a moving camera
+        /// needs a new 3D frame but must not force a full UI recapture. Hosts that
+        /// cache the last <c>UIFrame</c> can reuse it while this stays false.
+        /// </summary>
+        private bool _uiDirty = true;
+
         /// <summary>Worlds updated by the current fixed step. Reused to keep the
         /// pose-capture pass and the update pass on one world list.</summary>
         private readonly List<World> _steppedWorlds = new();
+
+        /// <summary>Remote worlds ticked by the replica pass this fixed step.
+        /// They need their own pose capture: they never enter the simulated set,
+        /// so without this the presented pose would stay at the last local step.</summary>
+        private readonly List<World> _replicaWorlds = new();
 
         /// <summary>
         /// Mark the render snapshot as stale. Called by <see cref="Element.MarkDirty"/>
@@ -445,7 +521,22 @@ namespace V12.Core
         /// Safe to call from any thread; <see cref="ConsumeRenderDirty"/> is the
         /// single consumer that atomically clears it.
         /// </summary>
-        public void MarkRenderDirty() => Interlocked.Exchange(ref _renderDirty, true);
+        public void MarkRenderDirty()
+        {
+            Interlocked.Exchange(ref _renderDirty, true);
+            Interlocked.Exchange(ref _uiDirty, true);
+        }
+
+        /// <summary>
+        /// Mark a 3D-only change that needs a new render frame but does not change
+        /// the UI model. Transform, mesh, material and camera changes use this so
+        /// a moving scene does not force every UI element to be captured again.
+        /// </summary>
+        public void MarkRenderOnlyDirty() => Interlocked.Exchange(ref _renderDirty, true);
+
+        /// <summary>Explicit UI invalidation. Equivalent to <see cref="MarkRenderDirty"/>
+        /// and kept as a named entry point so hosts and UI code read clearly.</summary>
+        public void MarkUiDirty() => MarkRenderDirty();
 
         /// <summary>
         /// Atomically read and clear the render-dirty flag. Returns true when at
@@ -454,6 +545,28 @@ namespace V12.Core
         /// on idle/static frames.
         /// </summary>
         public bool ConsumeRenderDirty() => Interlocked.Exchange(ref _renderDirty, false);
+
+        /// <summary>
+        /// Atomically read and clear the UI-dirty flag. Hosts use this to decide
+        /// whether to call <see cref="CaptureUI"/> and re-lay-out Paper, or reuse
+        /// the previous captured frame while only the 3D scene changed.
+        /// </summary>
+        public bool ConsumeUiDirty() => Interlocked.Exchange(ref _uiDirty, false);
+
+        /// <summary>
+        /// Non-consuming peek at the UI-dirty flag. Hosts that coalesce UI
+        /// rebuilds (see <c>FrameHost.UiRebuildMinIntervalSeconds</c>) check
+        /// this to decide whether a capture is due without clearing the flag
+        /// for a later frame.
+        /// </summary>
+        public bool UiDirty => Volatile.Read(ref _uiDirty);
+
+        /// <summary>
+        /// Command-line switches for this run. The host may replace this with a
+        /// platform-specific view (Godot's user args, for example) before gamepaks
+        /// initialize. Gamepaks read it through <c>GameRoot.Instance.LaunchArguments</c>.
+        /// </summary>
+        public LaunchArguments LaunchArguments { get; set; } = V12.Core.LaunchArguments.FromProcess();
 
         public GameRoot() {
             WorldManager = new WorldManager(this);
@@ -484,6 +597,11 @@ namespace V12.Core
             // Game-side audio bridge. It resolves "IAudioEngine" when Initialize runs;
             // hosts register their backend before calling GameRoot.Initialize().
             Registry.Register("AudioSystem", new V12.Core.Audio.AudioSystem());
+
+            // Networked voice. It resolves "AudioSystem" and "IAudioEngine" when it
+            // initializes, and stays idle until a world session has a NetworkWorldLink
+            // and the scene has a VoiceMicrophoneComponent.
+            Registry.Register("VoiceSystem", new V12.Core.Audio.VoiceSystem());
      
             // XRTrackingService is registered by the renderer (e.g. TwoDog)
             // when XR mode is active. PlayerComponent finds head/hand elements
@@ -504,7 +622,7 @@ namespace V12.Core
             Instance = this;
 
             // Tracy: name the main thread and emit build info as soon as the first GameRoot
-            // exists. V12Profiler is compile-time gated — these are no-ops unless TRACY is defined
+            // exists. V12Profiler is compile-time gated â€” these are no-ops unless TRACY is defined
             // (Debug / ExportDebug via pack-purr's TRACY constant).
             V12Profiler.SetThreadName("V12 Main");
             V12Profiler.AppInfo($"V12 Engine TRACY build - PID {Environment.ProcessId} - {DateTime.UtcNow:O}");
@@ -543,27 +661,6 @@ namespace V12.Core
 
             StartNetworkingThread();
             SetupUI();
-
-            if (Registry.Get("IRenderer") == null)
-            {
-                Log.Information("Starting V12 in headless mode");
-                renderer = null;
-            }
-            else
-            {
-                Log.Information("Found IRenderer, loading...");
-                renderer = (IRenderer)Registry.Get("IRenderer").ServiceInstance;
-            }
-
-            if (Registry.Get("IUIRenderer")?.ServiceInstance is IUIRenderer ui)
-            {
-                Log.Information("Found IUIRenderer, loading...");
-                uiRenderer = ui;
-            }
-            else
-            {
-                uiRenderer = null;
-            }
         }
 
         /// <summary>
@@ -625,170 +722,150 @@ namespace V12.Core
         
         public void V12Tick(float deltaTime = 1f / 60f)
         {
+            long started = Stopwatch.GetTimestamp();
             using var _tracyTick = V12Profiler.BeginZone("V12Tick", V12Profiler.Colors.Engine);
 
             // Run full game update (worlds, services, dashboard)
             using (V12Profiler.BeginZone("GameRoot.Update", V12Profiler.Colors.World))
                 Update(deltaTime);
                 
-            // Only build and send render/UI data when something changed, or every
-            // frame when interpolation is on: the alpha moves even on frames the
-            // fixed clock does not step.
-            bool interpolating = RenderInterpolation && !Simulation.IsPaused;
-            if ((renderer != null || uiRenderer != null) && (_renderDirty || interpolating))
-            {
-                _renderDirty = false;
-
-                if (renderer != null)
-                {
-                    using var _renderZone = V12Profiler.BeginZone("Build RenderPacket", V12Profiler.Colors.Capture);
-                    var packet = new RenderPacket();
-                    // One MeshDraw per element. GetAllRenderablesWithViewports
-                    // yields both a MeshRenderer and its wrapped MeshComponent;
-                    // drawing both double-submits the geometry.
-                    var meshEntries = GetAllRenderablesWithViewports()
-                        .Where(x => x.Renderable is IMeshRenderable)
-                        .GroupBy(x => x.Element.Id);
-
-                    foreach (var group in meshEntries)
-                    {
-                        var entry = group.FirstOrDefault(x => x.Renderable is V12.Components.Renderables.MeshRenderer);
-                        if (entry.Element == null) entry = group.First();
-                        var el = entry.Element;
-                        var mesh = (IMeshRenderable)entry.Renderable;
-                        var viewportId = entry.ViewportId;
-
-                        {
-                            // Packet materials must carry the same data as the
-                            // snapshot path: a renderer that consumes only the
-                            // packet would otherwise never see the element's
-                            // MaterialComponent.
-                            var mat = el.GetComponent<V12.Components.MaterialComponent>();
-                            var albedo = System.Drawing.Color.White;
-                            var metallic = 0.05f;
-                            var roughness = 0.75f;
-                            var uvOffset = System.Numerics.Vector2.Zero;
-                            var uvScale = System.Numerics.Vector2.One;
-                            string? texturePath = null;
-                            string? normalPath = null;
-                            string? metallicPath = null;
-                            string? roughnessPath = null;
-                            string? emissionPath = null;
-                            bool unlit = false;
-                            bool noDepthTest = false;
-                            var blend = MaterialBlendMode.Opaque;
-
-                            if (mat != null)
-                            {
-                                albedo = System.Drawing.Color.FromArgb(
-                                    (int)Math.Round(mat.A * 255f),
-                                    (int)Math.Round(mat.R * 255f),
-                                    (int)Math.Round(mat.G * 255f),
-                                    (int)Math.Round(mat.B * 255f));
-                                metallic = mat.Metallic;
-                                roughness = mat.Roughness;
-                                uvOffset = new System.Numerics.Vector2(mat.Uv1OffsetX, mat.Uv1OffsetY);
-                                uvScale = new System.Numerics.Vector2(mat.Uv1ScaleX, mat.Uv1ScaleY);
-                                texturePath = mat.AlbedoTexture ?? mat.TextureUrl;
-                                normalPath = mat.NormalTexture;
-                                metallicPath = mat.MetallicTexture;
-                                roughnessPath = mat.RoughnessTexture;
-                                emissionPath = mat.EmissionTexture;
-                                unlit = mat.Unlit;
-                                noDepthTest = mat.NoDepthTest;
-                                if (mat.A < 0.999f)
-                                    blend = MaterialBlendMode.Transparent;
-                            }
-                            else if (ModelMaterialOf(mesh) is { } modelMat)
-                            {
-                                // Keep the packet in step with the snapshot path:
-                                // a model with no MaterialComponent draws with the
-                                // material its file carries, not a flat default.
-                                albedo = System.Drawing.Color.FromArgb(
-                                    (int)Math.Round(modelMat.AlbedoColor.W * 255f),
-                                    (int)Math.Round(modelMat.AlbedoColor.X * 255f),
-                                    (int)Math.Round(modelMat.AlbedoColor.Y * 255f),
-                                    (int)Math.Round(modelMat.AlbedoColor.Z * 255f));
-                                metallic = modelMat.Metallic;
-                                roughness = modelMat.Roughness;
-                                texturePath = modelMat.AlbedoTexture;
-                                normalPath = modelMat.NormalTexture;
-                                metallicPath = modelMat.MetallicTexture;
-                                roughnessPath = modelMat.RoughnessTexture;
-                                emissionPath = modelMat.EmissionTexture;
-                            }
-
-                            packet.Meshes.Add(new MeshDraw
-                            {
-                                ElementId = el.Id,
-                                Mesh = mesh,
-                                ViewportId = viewportId,
-                                Active = true,
-                                HasWorld = true,
-                                World = ElementPlacement.RenderWorldMatrix(el),
-                                Albedo = albedo,
-                                Metallic = metallic,
-                                Roughness = roughness,
-                                AmbientOcclusion = 1f,
-                                Specular = 0.5f,
-                                NormalScale = 1f,
-                                AlphaCutoff = 0.5f,
-                                BlendMode = blend,
-                                Unlit = unlit,
-                                NoDepthTest = noDepthTest,
-                                UvOffset = uvOffset,
-                                UvScale = uvScale,
-                                TexturePath = texturePath,
-                                NormalTexturePath = normalPath,
-                                MetallicTexturePath = metallicPath,
-                                RoughnessTexturePath = roughnessPath,
-                                EmissionTexturePath = emissionPath,
-                                CastShadows = true,
-                                ReceiveShadows = true,
-                            });
-                        }
-                    }
-                    // Hierarchy mirror: every element's local placement so
-                    // renderers mirror the V12 tree (placement decisions
-                    // live here, never in renderer code).
-                    void CollectNodes(IWorldElement element)
-                    {
-                        if (element == null) return;
-                        packet.Nodes.Add(new NodePlacement
-                        {
-                            ElementId = element.Id,
-                            ParentId = element.Parent?.Id ?? 0,
-                            Local = ElementPlacement.ElementLocalMatrix(element),
-                        });
-                        if (element.Children != null)
-                            foreach (var child in element.Children.ToArray())
-                                CollectNodes(child);
-                    }
-                    foreach (var world in ActiveWorlds)
-                    {
-                        foreach (var rootEl in world.Root.ToArray())
-                            CollectNodes(rootEl);
-                    }
-                    renderer.QueueItems(packet);
-                }
-
-                // Hand the UI over — the renderer does not scout the world tree for it.
-                using (V12Profiler.BeginZone("CaptureUI", V12Profiler.Colors.Runtime))
-                    uiRenderer?.ApplyUI(CaptureUI());
-            }
-            using (V12Profiler.BeginZone("Renderer.step", V12Profiler.Colors.Renderer))
-            {
-                renderer?.step();
-                uiRenderer?.step();
-            }
+            // Presentation is a host concern. The engine orders the host's
+            // pipeline after simulation; it never resolves or calls a renderer
+            // itself. The pipeline owns capture, dirty checks, frame build and
+            // submit (see IRenderFramePipeline).
+            using (V12Profiler.BeginZone("GameRoot.RenderFrame", V12Profiler.Colors.Capture))
+                RenderPipeline?.Render(deltaTime);
 
             V12Profiler.FrameMark();
+            LastTickMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         }
 
         /// <summary>
-        /// Capture the current UI — screen-space <see cref="V12.Components.UI.CanvasComponent"/>
-        /// subtrees and their widget components — into a <see cref="UIFrame"/> to hand to
-        /// <see cref="uiRenderer"/>. Widgets are keyed by element id for backend reconciliation.
+        /// Build the legacy packet feed from the current world. The engine loop
+        /// no longer calls this: a packet-based backend drives its own host loop
+        /// and asks for a packet here. New backends consume <see cref="CaptureFrame"/>
+        /// through an <see cref="IRenderFramePipeline"/>.
+        /// </summary>
+        public RenderPacket BuildRenderPacket()
+        {
+            using var _zone = V12Profiler.BeginZone("Build RenderPacket", V12Profiler.Colors.Capture);
+            var packet = new RenderPacket();
+            // One MeshDraw per element. GetAllRenderablesWithViewports
+            // yields both a MeshRendererComponent and its wrapped MeshComponent;
+            // drawing both double-submits the geometry.
+            var meshEntries = GetAllRenderablesWithViewports()
+                .Where(x => x.Renderable is IMeshRenderable)
+                .GroupBy(x => x.Element.Id);
+
+            foreach (var group in meshEntries)
+            {
+                var entry = group.FirstOrDefault(x => x.Renderable is V12.Components.Renderables.MeshRendererComponent);
+                if (entry.Element == null) entry = group.First();
+                var el = entry.Element;
+                var mesh = (IMeshRenderable)entry.Renderable;
+                var viewportId = entry.ViewportId;
+
+                // Packet materials must carry the same data as the snapshot
+                // path: a renderer that consumes only the packet would otherwise
+                // never see the element's MaterialComponent.
+                var mat = el.GetComponent<V12.Components.MaterialComponent>();
+                var albedo = System.Drawing.Color.White;
+                var metallic = 0.05f;
+                var roughness = 0.75f;
+                var uvOffset = System.Numerics.Vector2.Zero;
+                var uvScale = System.Numerics.Vector2.One;
+                string? texturePath = null;
+                string? normalPath = null;
+                string? metallicPath = null;
+                string? roughnessPath = null;
+                string? emissionPath = null;
+                bool unlit = false;
+                bool noDepthTest = false;
+                var blend = MaterialBlendMode.Opaque;
+
+                if (mat != null)
+                {
+                    albedo = System.Drawing.Color.FromArgb(
+                        (int)Math.Round(mat.A * 255f),
+                        (int)Math.Round(mat.R * 255f),
+                        (int)Math.Round(mat.G * 255f),
+                        (int)Math.Round(mat.B * 255f));
+                    metallic = mat.Metallic;
+                    roughness = mat.Roughness;
+                    uvOffset = new System.Numerics.Vector2(mat.Uv1OffsetX, mat.Uv1OffsetY);
+                    uvScale = new System.Numerics.Vector2(mat.Uv1ScaleX, mat.Uv1ScaleY);
+                    texturePath = mat.AlbedoTexture ?? mat.TextureUrl;
+                    normalPath = mat.NormalTexture;
+                    metallicPath = mat.MetallicTexture;
+                    roughnessPath = mat.RoughnessTexture;
+                    emissionPath = mat.EmissionTexture;
+                    unlit = mat.Unlit;
+                    noDepthTest = mat.NoDepthTest;
+                    if (mat.A < 0.999f)
+                        blend = MaterialBlendMode.Transparent;
+                }
+
+
+                packet.Meshes.Add(new MeshDraw
+                {
+                    ElementId = el.Id,
+                    Mesh = mesh,
+                    ViewportId = viewportId,
+                    Active = true,
+                    HasWorld = true,
+                    World = ElementPlacement.RenderWorldMatrix(el),
+                    Albedo = albedo,
+                    Metallic = metallic,
+                    Roughness = roughness,
+                    AmbientOcclusion = 1f,
+                    Specular = 0.5f,
+                    NormalScale = 1f,
+                    AlphaCutoff = 0.5f,
+                    BlendMode = blend,
+                    Unlit = unlit,
+                    NoDepthTest = noDepthTest,
+                    UvOffset = uvOffset,
+                    UvScale = uvScale,
+                    TexturePath = texturePath,
+                    NormalTexturePath = normalPath,
+                    MetallicTexturePath = metallicPath,
+                    RoughnessTexturePath = roughnessPath,
+                    EmissionTexturePath = emissionPath,
+                    CastShadows = true,
+                    ReceiveShadows = true,
+                });
+            }
+
+            // Hierarchy mirror: every element's local placement so renderers
+            // mirror the V12 tree (placement decisions live here, never in
+            // renderer code).
+            void CollectNodes(IWorldElement element)
+            {
+                if (element == null) return;
+                packet.Nodes.Add(new NodePlacement
+                {
+                    ElementId = element.Id,
+                    ParentId = element.Parent?.Id ?? 0,
+                    Local = ElementPlacement.ElementLocalMatrix(element),
+                });
+                if (element.Children != null)
+                    foreach (var child in element.Children.ToArray())
+                        CollectNodes(child);
+            }
+            foreach (var world in ActiveWorlds)
+            {
+                foreach (var rootEl in world.Root.ToArray())
+                    CollectNodes(rootEl);
+            }
+
+            return packet;
+        }
+
+        /// <summary>
+        /// Capture the current UI â€” screen-space <see cref="V12.Components.UI.CanvasComponent"/>
+        /// subtrees and their widget components â€” into a <see cref="UIFrame"/> for
+        /// the host's frame pipeline. Widgets are keyed by element id for backend
+        /// reconciliation.
         /// </summary>
         public UIFrame CaptureUI()
         {
@@ -808,7 +885,7 @@ namespace V12.Core
             }
 
             // The UIBuilder root is a free-standing element (never added to a World), so it is
-            // not reached by the world walk above — include it explicitly.
+            // not reached by the world walk above â€” include it explicitly.
             if (Registry.Get("UIBuilder")?.ServiceInstance is IUIBuilder builder && builder.Root is IWorldElement builderRoot)
                 CaptureUICanvases(builderRoot, frame);
 
@@ -908,7 +985,13 @@ namespace V12.Core
             var node = new UINode { Id = element.Id, Name = element.Name ?? "" };
 
             var style = element.GetComponent<V12.Components.UI.UIStyleComponent>();
-            if (style != null) { node.StyleHint = style.StyleHint ?? ""; node.Flat = style.Flat; node.Anchor = style.Anchor ?? ""; }
+            if (style != null)
+            {
+                node.StyleHint = style.StyleHint ?? "";
+                node.Flat = style.Flat;
+                node.Anchor = style.Anchor ?? "";
+                node.TranslateY = style.TranslateY;
+            }
 
             var layout = element.GetComponent<V12.Components.UI.LayoutElementComponent>();
             if (layout != null)
@@ -923,6 +1006,36 @@ namespace V12.Core
                 node.TabTitle = tabPage.Title ?? "";
             }
 
+            if (element.GetComponent<V12.Components.UI.AxisGizmoComponent>() is { } gizmo)
+            {
+                node.Kind = UIWidgetKind.AxisGizmo;
+                node.GizmoAxes = gizmo.Axes;
+                node.GizmoRadius = gizmo.Radius;
+                return node;
+            }
+            if (element.GetComponent<V12.Components.UI.PieMenuComponent>() is { } pie)
+            {
+                node.Kind = UIWidgetKind.PieMenu;
+                node.Width = pie.Width; node.Height = pie.Height;
+                node.Absolute = pie.Absolute;
+                node.OffsetX = pie.OffsetX;
+                node.OffsetY = pie.OffsetY;
+                node.PieColors.AddRange(pie.SliceColors);
+                node.PieSelectedIndex = pie.SelectedIndex;
+                node.PieStartAngleDegrees = pie.StartAngleDegrees;
+                node.PieGapDegrees = pie.GapDegrees;
+                node.PieCornerRadius = pie.CornerRadius;
+                node.PieInnerRadius = pie.InnerRadius;
+                node.PieOuterRadius = pie.OuterRadius;
+                node.PieSliceColor = pie.SliceColor;
+                node.PieSelectedColor = pie.SelectedColor;
+                node.PieBorderColor = pie.BorderColor;
+                node.PieSelectedBorderColor = pie.SelectedBorderColor;
+                node.PieSelectedBorderWidth = pie.SelectedBorderWidth;
+                node.BorderWidth = pie.BorderWidth;
+                node.OnSelected = pie.SliceClicked;
+                return node;
+            }
             if (element.GetComponent<V12.Components.UI.ButtonComponent>() is { } button)
             {
                 node.Kind = UIWidgetKind.Button;
@@ -969,6 +1082,7 @@ namespace V12.Core
                 node.Text = input.Value;
                 node.Placeholder = input.Placeholder;
                 node.OnTextChanged = input.InvokeChanged;
+                node.OnInputFocusChanged = input.InvokeFocusChanged;
                 return node;
             }
             if (element.GetComponent<V12.Components.UI.ImageComponent>() is { } image)
@@ -984,6 +1098,8 @@ namespace V12.Core
                 node.Kind = UIWidgetKind.Icon;
                 node.ImageSource = icon.Icon;
                 node.Width = icon.Size; node.Height = icon.Size;
+                node.Color = icon.Tint;
+                node.OnClick = icon.OnClick;
                 return node;
             }
             if (element.GetComponent<V12.Components.UI.LabelComponent>() is { } label)
@@ -999,6 +1115,12 @@ namespace V12.Core
                 node.Width = rect.Width; node.Height = rect.Height;
                 node.Color = rect.BackgroundColor;
                 node.CornerRadius = rect.CornerRadius;
+                node.Absolute = rect.Absolute;
+                node.OffsetX = rect.OffsetX;
+                node.OffsetY = rect.OffsetY;
+                node.BorderWidth = rect.BorderWidth;
+                node.BorderColor = rect.BorderColor;
+                node.OnClick = rect.OnClick;
                 return node;
             }
             // Viewport must win over plain layout components: an element like an editor's
@@ -1040,6 +1162,11 @@ namespace V12.Core
             {
                 node.Kind = UIWidgetKind.Scroll;
                 node.Vertical = scroll.Vertical;
+                node.OnScroll = scroll.OnScroll;
+                node.ScrollItems = scroll.ScrollItems;
+                node.ScrollVisible = scroll.ScrollVisible;
+                node.ScrollOffset = scroll.ScrollOffset;
+                node.ShowScrollBar = scroll.ShowScrollBar;
                 if (element.GetComponent<V12.Components.UI.VLayoutComponent>() is { } sv)
                 { node.Spacing = sv.Spacing; node.Padding = sv.Padding; node.Expand = sv.Expand; }
                 else if (element.GetComponent<V12.Components.UI.HLayoutComponent>() is { } sh)
@@ -1124,11 +1251,11 @@ namespace V12.Core
                 return node;
             }
 
-            // ── Origami widgets (V12.Basic.Components.Origami.*) ─────────
+            // â”€â”€ Origami widgets (V12.Basic.Components.Origami.*) â”€â”€â”€â”€â”€â”€â”€â”€â”€
             // Resolved by type name / reflection to avoid V12 -> V12.Basic circular dependency.
             // When these components are present the UI renderer uses them; the fallback
             // path treats them as plain VLayout containers so they still lay out.
-            var origComp = element.Components.FirstOrDefault(c => c.GetType().Name is "CodeEditorComponent" or "DockSpaceComponent" or "DockPanelComponent");
+            var origComp = element.Components.FirstOrDefault(c => c.GetType().Name is "CodeEditorComponent" or "DockSpaceComponent" or "DockPanelComponent" or "FileDialogComponent");
             if (origComp != null)
             {
                 var t = origComp.GetType().Name;
@@ -1140,6 +1267,10 @@ namespace V12.Core
                     origComp.GetType().GetProperty(prop)?.GetValue(origComp) is bool b ? b : fallback;
                 float Float(string prop, float fallback) =>
                     origComp.GetType().GetProperty(prop)?.GetValue(origComp) is float f ? f : fallback;
+                string[] Strings(string prop) =>
+                    origComp.GetType().GetProperty(prop)?.GetValue(origComp) is IEnumerable<string> values
+                        ? values.ToArray()
+                        : Array.Empty<string>();
 
                 switch (t)
                 {
@@ -1158,6 +1289,10 @@ namespace V12.Core
                         node.AllowSplitting = Bool("AllowSplitting", true);
                         node.AllowFloating = Bool("AllowFloating", true);
                         node.DockPadding = Float("DockPadding", 0f);
+                        node.InsetTop = Float("InsetTop", 0f);
+                        node.InsetBottom = Float("InsetBottom", 0f);
+                        node.InsetLeft = Float("InsetLeft", 0f);
+                        node.InsetRight = Float("InsetRight", 0f);
                         node.Width = Float("Width", 0f);
                         node.Height = Float("Height", 0f);
                         node.LayoutJson = Str("LayoutJson", "");
@@ -1176,6 +1311,23 @@ namespace V12.Core
                         node.FloatingY = Float("FloatingY", 80f);
                         node.FloatingWidth = Float("FloatingWidth", 520f);
                         node.FloatingHeight = Float("FloatingHeight", 360f);
+                        return node;
+                    case "FileDialogComponent":
+                        node.Kind = UIWidgetKind.FileDialog;
+                        node.DialogMode = origComp.GetType().GetProperty("Mode")?.GetValue(origComp) is Enum dm ? Convert.ToInt32(dm) : 0;
+                        node.StartPath = Str("StartPath", "");
+                        node.Filters = new List<string>(Strings("Filters"));
+                        node.FilterLabels = new List<string>(Strings("FilterLabels"));                        node.DialogInline = Bool("Inline", false);
+                        node.Width = Float("Width", 0f);
+                        node.Height = Float("Height", 0f);
+                        node.DialogRequestId = (long)(origComp.GetType().GetProperty("RequestId")?.GetValue(origComp) ?? 0L);
+                        node.DialogCancel = Bool("RequestCancel", false);
+                        node.DialogResult = Str("Result", "");
+                        node.OnDialogResult = v =>
+                        {
+                            try { origComp.GetType().GetMethod("InvokeCompleted")?.Invoke(origComp, new object?[] { v }); }
+                            catch { }
+                        };
                         return node;
                 }
             }
@@ -1214,19 +1366,24 @@ namespace V12.Core
 
             void CollectRenderables(IWorldElement element)
             {
-                if (element == null)
+                // Active is local presentation state. An inactive element and its
+                // subtree are not drawn; this is how a client hides its own body.
+                if (element == null || !element.Active)
                     return;
 
                 if (element.Components != null)
                 {
-                    bool hasMeshRenderer = element.Components.Any(c => c is V12.Components.Renderables.MeshRenderer);
+                    bool hasMeshRendererComponent = element.Components.Any(c => c is V12.Components.Renderables.MeshRendererComponent);
 
                     foreach (var component in element.Components.ToArray())
                     {
                         if (component is not IRenderable r) continue;
 
-                        // Skip bare MeshComponent when a MeshRenderer wrapper exists
-                        if (component is V12.Components.MeshComponent && hasMeshRenderer)
+                        // A renderer component is the single draw entry; skip the
+                        // bare mesh so it cannot shadow the wrapper.
+                        if (hasMeshRendererComponent
+                            && component is IMeshRenderable
+                            && component is not V12.Components.Renderables.MeshRendererComponent)
                             continue;
                         renderables.Add(r);
                     }
@@ -1266,19 +1423,23 @@ namespace V12.Core
         /// optional view restriction. Views filter by world and layer; a
         /// renderable is not owned by a viewport.
         /// </summary>
-        public List<(IWorldElement Element, IRenderable Renderable, Guid WorldId, uint LayerMask, long ViewId)> GetAllRenderablesWithWorld()
+        /// <param name="includeLoaded">When true, walk every hydrated world
+        /// (what the renderer can draw) instead of only the simulated set.
+        /// Picking uses this so an edited, paused scene is still selectable;
+        /// callers filter by world id afterwards.</param>
+        public List<(IWorldElement Element, IRenderable Renderable, Guid WorldId, uint LayerMask, long ViewId)> GetAllRenderablesWithWorld(bool includeLoaded = false)
         {
             using var _zone = V12Profiler.BeginZone("GameRoot.GetAllRenderablesWithWorld", V12Profiler.Colors.Capture);
             var renderables = new List<(IWorldElement, IRenderable, Guid, uint, long)>();
 
             void CollectRenderables(IWorldElement element, Guid worldId)
             {
-                if (element == null)
+                if (element == null || !element.Active)
                     return;
 
                 if (element.Components != null)
                 {
-                    bool hasMeshRenderer = element.Components.Any(c => c is V12.Components.Renderables.MeshRenderer);
+                    bool hasMeshRendererComponent = element.Components.Any(c => c is V12.Components.Renderables.MeshRendererComponent);
                     var filter = element.GetComponent<RenderFilterComponent>();
                     uint layerMask = filter?.LayerMask ?? RenderLayers.Default;
                     long viewId = filter?.ViewId ?? 0;
@@ -1287,8 +1448,11 @@ namespace V12.Core
                     {
                         if (component is not IRenderable r) continue;
 
-                        // Skip bare MeshComponent when a MeshRenderer wrapper exists
-                        if (component is V12.Components.MeshComponent && hasMeshRenderer)
+                        // A renderer component is the single draw entry; skip the
+                        // bare mesh so it cannot shadow the wrapper.
+                        if (hasMeshRendererComponent
+                            && component is IMeshRenderable
+                            && component is not V12.Components.Renderables.MeshRendererComponent)
                             continue;
                         renderables.Add((element, r, worldId, layerMask, viewId));
                     }
@@ -1301,7 +1465,8 @@ namespace V12.Core
                 }
             }
 
-            foreach (var world in ActiveWorlds)
+            var worlds = includeLoaded ? LoadedWorldsForCapture() : ActiveWorlds;
+            foreach (var world in worlds)
             {
                 foreach (var element in world.Root.ToArray())
                     CollectRenderables(element, world.Id);
@@ -1422,6 +1587,22 @@ namespace V12.Core
                             ? view.CameraId
                             : FindCurrentCamera(targetWorld);
 
+                        Guid renderTextureId = Guid.Empty;
+                        int rtWidth = 0, rtHeight = 0;
+                        if (!string.IsNullOrWhiteSpace(view.RenderTextureName))
+                        {
+                            if (RenderTextures.TryGet(view.RenderTextureName, out var rt))
+                            {
+                                renderTextureId = rt.Id;
+                                rtWidth = rt.Width;
+                                rtHeight = rt.Height;
+                            }
+                            else
+                            {
+                                WarnMissingRenderTexture(view.RenderTextureName);
+                            }
+                        }
+
                         snapshot.Views.Add(new RenderViewSnapshot
                         {
                             ViewId = element.Id,
@@ -1433,8 +1614,11 @@ namespace V12.Core
                             ClearColor = ParseHexColor(view.ClearColor, Color.FromArgb(26, 26, 32)),
                             Priority = view.Priority,
                             IsActive = true,
-                            Width = Math.Max(0, view.Width),
-                            Height = Math.Max(0, view.Height),
+                            // An offscreen RT view has no UI rect; fall back to the
+                            // texture's own size so the view still resolves a rect.
+                            Width = view.Width != 0 ? view.Width : rtWidth,
+                            Height = view.Height != 0 ? view.Height : rtHeight,
+                            RenderTextureId = renderTextureId,
                         });
                     }
                 }
@@ -1511,19 +1695,24 @@ namespace V12.Core
                 // captured once per world; renderers draw it into every view
                 // whose world and layer mask match.
 
-                // ── Walk tree for renderables ──
+                // â”€â”€ Walk tree for renderables â”€â”€
                 void CaptureRenderables(IWorldElement element, HashSet<long> renderedElementIds)
                 {
-                    if (element?.Components == null) return;
+                    // Inactive elements and their subtrees are not captured. A
+                    // client uses this to hide its own replicated body.
+                    if (element?.Components == null || !element.Active) return;
 
                     // Determine which components to snapshot (avoid duplicates per element)
-                    bool hasMeshRenderer = element.Components.Any(c => c is V12.Components.Renderables.MeshRenderer);
+                    bool hasMeshRendererComponent = element.Components.Any(c => c is V12.Components.Renderables.MeshRendererComponent);
 
                     IRenderable primaryRenderable = null;
                     foreach (var c in element.Components)
                     {
                         if (c is not IRenderable r) continue;
-                        if (r is MeshComponent && hasMeshRenderer) continue;
+                        if (hasMeshRendererComponent
+                            && c is IMeshRenderable
+                            && c is not V12.Components.Renderables.MeshRendererComponent)
+                            continue;
                         primaryRenderable = r;
                         break;
                     }
@@ -1661,7 +1850,7 @@ namespace V12.Core
                         MeshComponent mc = null;
                         if (mesh is MeshComponent mcDirect)
                             mc = mcDirect;
-                        else if (mesh is MeshRenderer mr && mr.Mesh is MeshComponent mcWrap)
+                        else if (mesh is MeshRendererComponent mr && mr.Mesh is MeshComponent mcWrap)
                             mc = mcWrap;
 
                         if (mc != null)
@@ -1692,8 +1881,8 @@ namespace V12.Core
                         else
                         {
                             // Any other IMeshRenderable (BoxMesh, CylinderMesh,
-                            // …): flat triangle soup through the MeshCustom
-                            // path. Meshes carry no transforms — points are
+                            // â€¦): flat triangle soup through the MeshCustom
+                            // path. Meshes carry no transforms â€” points are
                             // absolute and the element transform places them.
                             rs.NodeType = SnapshotNodeType.MeshCustom;
                             rs.MeshPoints = mesh.MeshPoints;
@@ -1738,12 +1927,7 @@ namespace V12.Core
                             rs.MatUvScaleX = matComp.Uv1ScaleX;
                             rs.MatUvScaleY = matComp.Uv1ScaleY;
                         }
-                        else if (ModelMaterialOf(mesh) is { } modelMat)
-                        {
-                            // No MaterialComponent: the model keeps the material
-                            // it was authored with instead of a flat default.
-                            ApplyModelMaterial(ref rs, modelMat);
-                        }
+
 
                         if (renderable is V12.Core.Interfaces.Renderer.ISkinnedMeshRenderable skinned)
                         {
@@ -1775,6 +1959,7 @@ namespace V12.Core
                         rs.SizeX = sprite.Size.X;
                         rs.SizeY = sprite.Size.Y;
                         rs.Tint = sprite.Tint;
+                        rs.SpriteBillboard = sprite.Billboard;
                     }
                     // SVG
                     else if (renderable is ISvgRenderable svg)
@@ -1784,6 +1969,7 @@ namespace V12.Core
                         rs.SizeX = svg.Size.X;
                         rs.SizeY = svg.Size.Y;
                         rs.Tint = svg.Tint;
+                        rs.SpriteBillboard = svg.Billboard;
                     }
                     // Text
                     else if (renderable is ITextRenderable text)
@@ -1848,48 +2034,7 @@ namespace V12.Core
                 Collect(root);
         }
 
-        /// <summary>
-        /// The model-authored material behind a mesh renderable. A
-        /// <see cref="V12.Components.Renderables.MeshRenderer"/> wraps its mesh,
-        /// so unwrap before asking; returns null when there is none to offer.
-        /// </summary>
-        private static IModelMaterialSource? ModelMaterialOf(IMeshRenderable mesh) =>
-            mesh as IModelMaterialSource
-            ?? (mesh as V12.Components.Renderables.MeshRenderer)?.Mesh as IModelMaterialSource;
 
-        /// <summary>
-        /// Fills a snapshot's PBR fields from a model's own material. UV scale
-        /// must be set explicitly: the struct defaults to 0, and a zeroed
-        /// UvScale collapses every texture onto a single texel.
-        /// </summary>
-        private static void ApplyModelMaterial(ref RenderableSnapshot rs, IModelMaterialSource source)
-        {
-            rs.MatR = source.AlbedoColor.X;
-            rs.MatG = source.AlbedoColor.Y;
-            rs.MatB = source.AlbedoColor.Z;
-            rs.MatA = source.AlbedoColor.W;
-            rs.MatUnlit = source.Unlit;
-            rs.MatNoDepth = false;
-            rs.MatMetallic = source.Metallic;
-            rs.MatRoughness = source.Roughness;
-            rs.MatEmissionR = source.Emission.X;
-            rs.MatEmissionG = source.Emission.Y;
-            rs.MatEmissionB = source.Emission.Z;
-            rs.MatEmissionEnergy = source.EmissionStrength;
-            rs.MatNormalScale = 1f;
-            rs.MatAlphaCutoff = source.AlphaCutoff;
-            rs.MatDoubleSided = source.DoubleSided;
-            rs.MatTriplanarSharpness = 1f;
-            rs.MatTexturePath = source.AlbedoTexture ?? "";
-            rs.MatNormalTexturePath = source.NormalTexture ?? "";
-            rs.MatMetallicTexturePath = source.MetallicTexture ?? "";
-            rs.MatRoughnessTexturePath = source.RoughnessTexture ?? "";
-            rs.MatEmissionTexturePath = source.EmissionTexture ?? "";
-            rs.MatUvOffsetX = 0f;
-            rs.MatUvOffsetY = 0f;
-            rs.MatUvScaleX = 1f;
-            rs.MatUvScaleY = 1f;
-        }
 
         private void SetupUI()
         {
@@ -1936,7 +2081,7 @@ namespace V12.Core
                     var world = SelectedWorld;
                     if (world == null)
                     {
-                        Log.Warning("Client connected but SelectedWorld is null – no WorldSync sent.");
+                        Log.Warning("Client connected but SelectedWorld is null â€“ no WorldSync sent.");
                         return;
                     }
 
@@ -1966,7 +2111,7 @@ namespace V12.Core
                         }
                     }
 
-                    Log.Information("Client connected → sending WorldSync '{WorldName}' ({Count} elements)", world.WorldName, world.Root.Count);
+                    Log.Information("Client connected â†’ sending WorldSync '{WorldName}' ({Count} elements)", world.WorldName, world.Root.Count);
                     try
                     {
                         // Publish all MeshComponent data into SyncValues so the SyncManager
@@ -2042,7 +2187,7 @@ namespace V12.Core
                     if (client != null)
                         return client.IsConnected;
                 }
-                catch { /* registry not ready yet – treat as no peer */ }
+                catch { /* registry not ready yet â€“ treat as no peer */ }
 
                 return false;
             };
@@ -2118,14 +2263,28 @@ namespace V12.Core
         /// </summary>
         public void Update(float deltaTime)
         {
+            long started = Stopwatch.GetTimestamp();
             using var _zone = V12Profiler.BeginZone("GameRoot.Update(real)", V12Profiler.Colors.World);
+
+            // Debugger-requested steps run on the host thread, before the normal
+            // accumulator, so "advance N ticks" never re-enters the simulation
+            // from an HTTP thread.
+            int manualSteps = Interlocked.Exchange(ref _pendingFixedSteps, 0);
+            for (int i = 0; i < manualSteps; i++)
+                Simulation.StepOnce(FixedUpdate);
+
+            if (manualSteps > 0)
+                MarkRenderDirty();
+
             Simulation.Advance(deltaTime, FixedUpdate);
 
             // A paused clock runs no fixed steps, so queued scene edits would
             // otherwise never apply. Drain on the render tick instead; receipts
             // still record the (frozen) tick, so a replay can tell the two apart.
-            if (Simulation.IsPaused)
+            if (Simulation.IsPaused || manualSteps > 0)
                 Introspection.DrainCommands(Simulation.Tick, paused: true);
+
+            LastUpdateMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         }
 
         /// <summary>
@@ -2134,6 +2293,7 @@ namespace V12.Core
         /// </summary>
         public void FixedUpdate(float fixedDeltaTime)
         {
+            long started = Stopwatch.GetTimestamp();
             using var _zone = V12Profiler.BeginZone("GameRoot.FixedUpdate", V12Profiler.Colors.World);
 
             // Recompute visibility/simulation so a focused or pinned session can
@@ -2150,9 +2310,26 @@ namespace V12.Core
                     _steppedWorlds.Add(world);
             }
 
+            // Replicated worlds are not in the simulated set, so their components
+            // never tick on their own. Collect the ones the replica pass below
+            // will tick so they are captured too. A client that joins a host
+            // moves its session from simulated to remote; without a fresh capture
+            // the presented pose stays at the last local step and the client's
+            // camera renders the spawn pose forever.
+            _replicaWorlds.Clear();
+            foreach (var session in WorldManager.Sessions)
+            {
+                if (!session.SimulateRemoteWorld) continue;
+                if (session.Applied.Simulated || !session.Applied.Hydrated) continue;
+                if (session.World.TickingEnabled)
+                    _replicaWorlds.Add(session.World);
+            }
+
             if (RenderInterpolation)
             {
                 foreach (var world in _steppedWorlds)
+                    world.BeginRenderPoseSnapshot();
+                foreach (var world in _replicaWorlds)
                     world.BeginRenderPoseSnapshot();
             }
 
@@ -2176,13 +2353,10 @@ namespace V12.Core
             // presentation components. This is a separate pass on purpose: it must
             // not pull a remote world into ActiveWorlds, which would also start
             // host-owned physics, audio and capture for it.
-            foreach (var session in WorldManager.Sessions)
+            foreach (var world in _replicaWorlds)
             {
-                if (!session.SimulateRemoteWorld) continue;
-                if (session.Applied.Simulated || !session.Applied.Hydrated) continue;
-                var world = session.World;
-                if (world.TickingEnabled)
-                    world.Update(fixedDeltaTime, session.Authorities, session.LocalPlayerId, isHost: false);
+                if (WorldManager.FindSession(world) is not { } session) continue;
+                world.Update(fixedDeltaTime, session.Authorities, session.LocalPlayerId, isHost: false);
             }
 
             // Session-owned channels are independent of the legacy process-wide
@@ -2196,13 +2370,23 @@ namespace V12.Core
 
             // End-of-step pose is taken after physics and gameplay services have
             // written their transforms, so interpolation sees the final pose.
+            // Remote worlds land here too, after replication has applied the
+            // host's state for this step.
             if (RenderInterpolation)
             {
                 foreach (var world in _steppedWorlds)
                     world.EndRenderPoseSnapshot();
+                foreach (var world in _replicaWorlds)
+                    world.EndRenderPoseSnapshot();
             }
 
             _steppedWorlds.Clear();
+            _replicaWorlds.Clear();
+
+            LastFixedUpdateMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            AverageFixedUpdateMilliseconds = AverageFixedUpdateMilliseconds <= 0
+                ? LastFixedUpdateMilliseconds
+                : AverageFixedUpdateMilliseconds * 0.9 + LastFixedUpdateMilliseconds * 0.1;
         }
 
         // Input handler that toggles the core Dashboard/Inspector on Escape or Dash.

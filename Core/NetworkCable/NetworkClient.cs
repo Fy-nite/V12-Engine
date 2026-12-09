@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using LiteNetLib;
 using V12.Core.Diagnostics;
 using V12.Core.Networking;
+using V12.Voice;
 
 namespace V12.Core.NetworkCable
 {
@@ -54,6 +55,12 @@ namespace V12.Core.NetworkCable
         public event Action? OnDisconnected;
         /// <summary>Raised when an outbound connection attempt fails. Argument is the exception.</summary>
         public event Action<Exception>? OnConnectionFailed;
+
+        /// <summary>
+        /// Raised on the network poll thread for every voice frame the server sends.
+        /// Handlers must be thread safe and must not block.
+        /// </summary>
+        public event Action<ReadOnlyMemory<byte>>? VoiceReceived;
 
         /// <summary>
         /// Create a new network client.
@@ -117,7 +124,8 @@ namespace V12.Core.NetworkCable
             var net = new NetManager(this)
             {
                 DisconnectTimeout = 15000,
-                MaxConnectAttempts = 5
+                MaxConnectAttempts = 5,
+                ChannelsCount = LiteNetWire.ChannelCount,
             };
             net.Start();
             _net = net;
@@ -185,6 +193,32 @@ namespace V12.Core.NetworkCable
             }
         }
 
+        /// <summary>
+        /// Sends one raw voice frame to the server, which relays it to the other
+        /// clients. Returns false when the connection is not ready or the frame is
+        /// the wrong size.
+        /// </summary>
+        public bool SendVoice(ReadOnlySpan<byte> packet)
+        {
+            var peer = _peer;
+            if (peer is null || peer.ConnectionState != ConnectionState.Connected)
+                return false;
+
+            if (packet.Length == 0 || packet.Length > VoicePacket.HeaderSize + VoicePacket.MaxPayloadSize)
+                return false;
+
+            try
+            {
+                peer.Send(packet, LiteNetWire.VoiceChannel, DeliveryMethod.Sequenced);
+                return true;
+            }
+            catch
+            {
+                // A dead or malformed connection is not worth logging at 50 frames a second.
+                return false;
+            }
+        }
+
         // ── INetEventListener ──────────────────────────────────────────────────
         public void OnPeerConnected(NetPeer peer)
         {
@@ -221,6 +255,28 @@ namespace V12.Core.NetworkCable
         public void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
         {
             using var _zone = V12Profiler.BeginZone("NetworkClient.OnNetworkReceive", V12Profiler.Colors.Runtime);
+
+            if (channel == LiteNetWire.VoiceChannel)
+            {
+                try
+                {
+                    byte[] data = reader.GetRemainingBytes();
+                    if (data.Length > VoicePacket.HeaderSize &&
+                        data.Length <= VoicePacket.HeaderSize + VoicePacket.MaxPayloadSize)
+                        VoiceReceived?.Invoke(data);
+                }
+                catch
+                {
+                    // Drop a malformed frame; never disturb the poll loop.
+                }
+                finally
+                {
+                    reader.Recycle();
+                }
+
+                return;
+            }
+
             try
             {
                 var message = LiteNetWire.Deserialize(reader.GetRemainingBytes());

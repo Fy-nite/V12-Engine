@@ -106,7 +106,10 @@ namespace V12.Core
                     return;
 
                 _localTransform = value;
-                MarkDirty();
+                // Transforms are the main source of per-frame dirt in a live
+                // scene. They must not pull the whole UI through CaptureUI.
+                GameRoot.Instance?.MarkRenderOnlyDirty();
+                OnDirty?.Invoke(this);
             }
         }
 
@@ -141,7 +144,7 @@ namespace V12.Core
             get
             {
                 // Single definition of local placement lives in
-                // ElementPlacement (LocalTransform × ScaleComponent);
+                // ElementPlacement (LocalTransform Ã— ScaleComponent);
                 // ancestors compose here.
                 var local = ElementPlacement.ElementLocalMatrix(this);
                 if (Parent != null)
@@ -160,6 +163,21 @@ namespace V12.Core
         private TRS _renderPoseFrom;
         private TRS _renderPoseTo;
         private bool _hasRenderPose;
+
+        /// <summary>
+        /// False for an element whose pose is written by the host on every
+        /// rendered frame rather than by the fixed-step simulation. XR tracked
+        /// heads and hands are the canonical case: interpolating between the two
+        /// snapshots taken at fixed steps renders a pose up to two fixed steps
+        /// old, which reads as the hands trailing the headset and jittering when
+        /// the render and simulation rates do not line up (Quest, Android, a
+        /// 72/90/120 Hz panel). A direct element renders its exact local pose and
+        /// composes against the exact parent world, so it stays locked to the
+        /// host camera. Defaults to true; nothing changes for simulated content.
+        /// </summary>
+        public bool InterpolateRenderPose { get => _interpolateRenderPose; set => _interpolateRenderPose = value; }
+
+        private bool _interpolateRenderPose = true;
 
         /// <summary>Snapshot the pose at the start of a fixed step.</summary>
         internal void BeginRenderPose()
@@ -198,7 +216,7 @@ namespace V12.Core
             get
             {
                 GameRoot? root = GameRoot.Instance;
-                if (!_hasRenderPose || root?.RenderInterpolation != true)
+                if (!_interpolateRenderPose || !_hasRenderPose || root?.RenderInterpolation != true)
                     return ElementPlacement.ElementLocalMatrix(this);
 
                 float alpha = root.InterpolationAlpha;
@@ -219,7 +237,13 @@ namespace V12.Core
             {
                 Matrix4x4 local = RenderLocalTransform;
                 if (Parent is Element parent)
-                    return local * parent.RenderWorldTransform;
+                {
+                    // A direct pose is written for THIS rendered frame, so it
+                    // must ride the exact ancestor pose too. Composing it with
+                    // an interpolated parent yields a hand that is exact in
+                    // tracking space but dragged back by the old origin.
+                    return local * (InterpolateRenderPose ? parent.RenderWorldTransform : parent.WorldTransform);
+                }
 
                 // A non-Element parent cannot interpolate; compose with its
                 // current world so a custom element still renders sensibly.
@@ -303,8 +327,12 @@ namespace V12.Core
                 else if (previousParent == null && world != null && world.Root.Contains(child))
                     world.RemoveElement(child);
 
+                // Fresh elements arrive with no parent and cannot already be in
+                // this list. Skipping the linear Contains scan here turns a wide
+                // UI build (thousands of siblings) from O(n^2) into O(n).
+                bool needsMembershipCheck = child.Parent != null;
                 child.Parent = this;
-                if (!Children.Contains(child))
+                if (!needsMembershipCheck || !Children.Contains(child))
                 {
                     Children.Add(child);
                     added = true;
@@ -347,6 +375,8 @@ namespace V12.Core
 
         public IComponent AddComponent(IComponent component)
         {
+            ComponentRules.EnsureExclusiveGroup(this, component);
+
             component.OnAttach(this);
             var world = FindWorldForElement();
             world?.Lock.EnterWriteLock();
@@ -362,9 +392,15 @@ namespace V12.Core
                 component.RaiseDirty();
             }
             finally { world?.Lock.ExitWriteLock(); }
-            MarkDirty(); // re-capture a frame so the renderer materializes the new component's node
+
+            // Adding a component is a structural change and is rare compared to
+            // per-frame transforms. Always invalidate the UI model so custom
+            // component implementations cannot be missed; property changes are
+            // classified separately by ComponentBase.MarkDirty.
+            GameRoot.Instance?.MarkUiDirty();
             return component;
         }
+
         public void RemoveComponent(IComponent component)
         {
             var world = FindWorldForElement();

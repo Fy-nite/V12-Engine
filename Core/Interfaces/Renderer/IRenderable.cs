@@ -1,4 +1,4 @@
-using Assimp;
+﻿using Assimp;
 using Assimp.Unmanaged;
 using System;
 using System.Collections.Generic;
@@ -78,10 +78,10 @@ namespace V12.Core.Interfaces.Renderer
     public interface ITransformRenderable : IRenderable
     {
         /// <summary>Mesh-LOCAL matrix: dimensions plus the component's offset
-        /// relative to its element. Never contains element or world placement —
-        /// V12 composes the world matrix (mesh-local × element
+        /// relative to its element. Never contains element or world placement â€”
+        /// V12 composes the world matrix (mesh-local Ã— element
         /// <c>WorldTransform</c>, inner-to-outer row-vector order, like
-        /// <c>local × parent</c> everywhere else) and renderers consume that.
+        /// <c>local Ã— parent</c> everywhere else) and renderers consume that.
         /// See <see cref="ISpatial"/>.</summary>
         public Matrix4x4 Transform { get; }
         public bool IsWorldLocked { get; }  // true = world space, false = body/hand-locked for XR
@@ -129,51 +129,20 @@ namespace V12.Core.Interfaces.Renderer
         public double[]? MeshTangents => null;
     }
 
-    /// <summary>
-    /// Material authored inside a 3D model file (GLB/GLTF/OBJ/…). The engine
-    /// reads this when the element carries no <c>MaterialComponent</c>, so a
-    /// model keeps the surface its author baked in. A <c>MaterialComponent</c>
-    /// always wins; this is the fallback, never an override.
-    /// </summary>
-    public interface IModelMaterialSource : IComponent
-    {
-        /// <summary>Base colour multiplied over the albedo texture.</summary>
-        public Vector4 AlbedoColor { get; }
-        public float Metallic { get; }
-        public float Roughness { get; }
-
-        // Absolute paths (embedded textures are extracted to a temp cache first),
-        // or null when the model does not use that slot.
-        public string? AlbedoTexture { get; }
-        public string? NormalTexture { get; }
-        public string? MetallicTexture { get; }
-        public string? RoughnessTexture { get; }
-        public string? EmissionTexture { get; }
-
-        // Surface flags. Defaulted so an existing source keeps compiling, but a
-        // loader that knows better must report them: dropping them is what makes
-        // an imported skybox render inside-out and unlit models come out shaded.
-        /// <summary>Draw both faces of every triangle.</summary>
-        public bool DoubleSided => false;
-
-        /// <summary>Skip lighting and draw the albedo straight.</summary>
-        public bool Unlit => false;
-
-        /// <summary>Emissive tint multiplied over <see cref="EmissionTexture"/>.</summary>
-        public Vector4 Emission => Vector4.Zero;
-
-        /// <summary>Multiplier on <see cref="Emission"/>.</summary>
-        public float EmissionStrength => 1f;
-
-        /// <summary>Alpha-test threshold for masked materials.</summary>
-        public float AlphaCutoff => 0.5f;
-    }
 
     public interface ISpriteRenderable : ITransformRenderable
     {
         public ITexture Texture { get; }
         public Vector2 Size { get; }
         public Color Tint { get; }
+        public WorldBillboardMode Billboard => WorldBillboardMode.None;
+    }
+
+    public enum WorldBillboardMode
+    {
+        None,
+        Enabled,
+        YAxis,
     }
 
     public interface ITextRenderable : ITransformRenderable
@@ -189,5 +158,6 @@ namespace V12.Core.Interfaces.Renderer
         public string SvgContent { get; }
         public Vector2 Size { get; }
         public Color Tint { get; }
+        public WorldBillboardMode Billboard => WorldBillboardMode.None;
     }
 }

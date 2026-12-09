@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -115,9 +115,9 @@ public sealed class AudioSystem : IGameService
         _frame++;
 
         if (!_busesCreated)
-            CreateBuses(engine);
+            EnsureBuses();
 
-        var listener = FindListener(gameRoot);
+        var listener = AudioSpatialMath.FindListener(gameRoot);
 
         foreach (var world in gameRoot.ActiveWorlds)
         {
@@ -127,6 +127,19 @@ public sealed class AudioSystem : IGameService
 
         if (_frame % 120 == 0)
             CleanupStaleBindings();
+    }
+
+    /// <summary>
+    /// Creates the built-in buses once the engine is running. Idempotent, so a
+    /// service that needs a bus (voice) can ask without depending on update order.
+    /// </summary>
+    public void EnsureBuses()
+    {
+        var engine = _engine;
+        if (engine is null || !engine.IsRunning || _busesCreated)
+            return;
+
+        CreateBuses(engine);
     }
 
     private void CreateBuses(IAudioEngine engine)
@@ -148,7 +161,7 @@ public sealed class AudioSystem : IGameService
         _busesCreated = true;
     }
 
-    private void Visit(IWorldElement element, ListenerState listener)
+    private void Visit(IWorldElement element, AudioListenerState listener)
     {
         if (element?.Components is null)
             return;
@@ -166,7 +179,7 @@ public sealed class AudioSystem : IGameService
             Visit(child, listener);
     }
 
-    private void UpdateSource(IAudioSource source, ListenerState listener)
+    private void UpdateSource(IAudioSource source, AudioListenerState listener)
     {
         var engine = _engine;
         if (engine is null)
@@ -272,19 +285,17 @@ public sealed class AudioSystem : IGameService
         float gain = source.Volume;
         float pan = source.Pan;
 
-        if (listener.HasValue && source.SpatialBlend > 0f)
-        {
-            var toSource = source.Position - listener.Position;
-            float distance = toSource.Length();
-            gain *= Attenuate(source.Attenuation, distance, source.MinDistance, source.MaxDistance);
-
-            if (distance > 0.0001f)
-            {
-                var direction = toSource / distance;
-                float spatialPan = Vector3.Dot(direction, listener.GetRight());
-                pan = Math.Clamp(pan + spatialPan * source.SpatialBlend, -1f, 1f);
-            }
-        }
+        AudioSpatialMath.Spatialize(
+            listener,
+            source.Position,
+            source.Volume,
+            source.Pan,
+            source.MinDistance,
+            source.MaxDistance,
+            source.Attenuation,
+            source.SpatialBlend,
+            out gain,
+            out pan);
 
         if (mixer is not null)
         {
@@ -478,33 +489,6 @@ public sealed class AudioSystem : IGameService
     public bool TryGetChannel(IAudioSource source, out IAudioChannel channel)
         => TryGetChannel(source.Id, out channel);
 
-    private static float Attenuate(
-        AudioAttenuationModel model,
-        float distance,
-        float minDistance,
-        float maxDistance)
-    {
-        if (model == AudioAttenuationModel.None)
-            return 1f;
-
-        if (distance <= minDistance)
-            return 1f;
-
-        if (maxDistance <= minDistance || distance >= maxDistance)
-            return 0f;
-
-        return model switch
-        {
-            AudioAttenuationModel.Linear =>
-                1f - ((distance - minDistance) / (maxDistance - minDistance)),
-            AudioAttenuationModel.InverseDistance =>
-                minDistance / distance,
-            AudioAttenuationModel.Exponential =>
-                MathF.Pow(minDistance / distance, 2f),
-            _ => 1f,
-        };
-    }
-
     private void CleanupStaleBindings()
     {
         List<long>? stale = null;
@@ -559,87 +543,4 @@ public sealed class AudioSystem : IGameService
             : _buses.TryGetValue(bus, out var audioBus) ? audioBus.Gain : 1f;
     }
 
-    private ListenerState FindListener(GameRoot? gameRoot)
-    {
-        if (gameRoot is null)
-            return default;
-
-        var listenerElement = gameRoot.FindElementWithComponent<IAudioListener>();
-        if (listenerElement is not null)
-        {
-            var listener = listenerElement.GetComponent<IAudioListener>();
-            if (listener is not null)
-            {
-                return new ListenerState
-                {
-                    Position = listener.Position,
-                    Forward = listener.Forward,
-                    Up = listener.Up,
-                    HasValue = true,
-                };
-            }
-        }
-
-        var cameraElement = gameRoot.SelectedWorld?.FindElementWithComponentRecursive<ICameraRenderable>();
-        if (cameraElement is null)
-        {
-            foreach (var world in gameRoot.ActiveWorlds)
-            {
-                cameraElement = world.FindElementWithComponentRecursive<ICameraRenderable>();
-                if (cameraElement is not null)
-                    break;
-            }
-        }
-
-        if (cameraElement is null)
-            return default;
-
-        var matrix = cameraElement.WorldTransform;
-        var position = new Vector3(matrix.M41, matrix.M42, matrix.M43);
-        var forward = -new Vector3(matrix.M31, matrix.M32, matrix.M33);
-        var up = new Vector3(matrix.M21, matrix.M22, matrix.M23);
-
-        if (forward.LengthSquared() < 0.0001f)
-            forward = -Vector3.UnitZ;
-        else
-            forward = Vector3.Normalize(forward);
-
-        if (up.LengthSquared() < 0.0001f)
-            up = Vector3.UnitY;
-        else
-            up = Vector3.Normalize(up);
-
-        var right = Vector3.Cross(forward, up);
-        if (right.LengthSquared() < 0.0001f)
-            right = Vector3.UnitX;
-        else
-            right = Vector3.Normalize(right);
-
-        return new ListenerState
-        {
-            Position = position,
-            Forward = forward,
-            Up = up,
-            Right = right,
-            HasValue = true,
-        };
-    }
-
-    private struct ListenerState
-    {
-        public Vector3 Position;
-        public Vector3 Forward;
-        public Vector3 Up;
-        public Vector3 Right;
-        public bool HasValue;
-
-        public readonly Vector3 GetRight()
-        {
-            if (Right.LengthSquared() > 0.0001f)
-                return Right;
-
-            var right = Vector3.Cross(Forward, Up);
-            return right.LengthSquared() > 0.0001f ? Vector3.Normalize(right) : Vector3.UnitX;
-        }
-    }
 }

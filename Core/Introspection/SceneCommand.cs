@@ -83,7 +83,9 @@ namespace V12.Core.Introspection
         public SnapshotValue Value { get; set; }
         /// <summary>Required by <see cref="SceneOp.SetTransform"/> and optional on
         /// <see cref="SceneOp.Spawn"/>. Nullable on purpose: a
-        /// <c>default(TRS)</c> has a zero scale and would collapse a spawned element.</summary>
+        /// <c>default(TRS)</c> has a zero scale and would collapse a spawned element.
+        /// A partial spawn transform is normalized to identity rotation and unit
+        /// scale by <see cref="SceneCommandApplier"/>.</summary>
         public TRS? Transform { get; set; }
         /// <summary>Destination parent for <see cref="SceneOp.Spawn"/> or
         /// <see cref="SceneOp.Reparent"/>. 0 means the world root.</summary>

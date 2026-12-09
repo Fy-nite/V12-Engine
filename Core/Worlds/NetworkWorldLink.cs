@@ -53,6 +53,14 @@ namespace V12.Core
         /// <summary>Client-side message outside the built-in world protocol, raised on the game thread.</summary>
         public event Action<MessageDTO>? ServerMessage;
 
+        /// <summary>
+        /// Raised on the network poll thread for every voice frame this peer should
+        /// hear. On the host that includes frames relayed from clients; on a client it
+        /// includes the host's voice and every other client's relayed voice. The
+        /// frame still carries the speaker's server-assigned id in its header.
+        /// </summary>
+        public event Action<ReadOnlyMemory<byte>>? VoiceFrameReceived;
+
         public bool IsConnected => _isHost
             ? _host?.ClientCount > 0
             : _client?.IsConnected == true;
@@ -115,6 +123,7 @@ namespace V12.Core
 
             _host.OnClientConnected += OnClientConnected;
             _host.OnClientDisconnected += OnClientDisconnected;
+            _host.VoiceReceived += OnHostVoiceReceived;
             _host.OnStartFailed += ex =>
                 GameRoot.Log.Error(ex, "World host '{World}' failed to start", _session.World.WorldName);
             _ = _host.StartAsync();
@@ -131,8 +140,15 @@ namespace V12.Core
                 GameRoot.Log.Warning("World link disconnected from {Host}:{Port}", host, port);
             _client.OnConnectionFailed += ex =>
                 GameRoot.Log.Warning(ex, "World link failed to connect to {Host}:{Port}", host, port);
+            _client.VoiceReceived += OnClientVoiceReceived;
             _ = _client.ConnectAsync();
         }
+
+        private void OnHostVoiceReceived(ReadOnlyMemory<byte> frame)
+            => VoiceFrameReceived?.Invoke(frame);
+
+        private void OnClientVoiceReceived(ReadOnlyMemory<byte> frame)
+            => VoiceFrameReceived?.Invoke(frame);
 
         private void OnClientConnected(long playerId)
         {
@@ -209,6 +225,24 @@ namespace V12.Core
             if (_isHost || _disposed || message == null) return false;
             _session.Cables.SendData(message);
             return true;
+        }
+
+        /// <summary>
+        /// Sends one raw voice frame. A host broadcasts it to every client; a client
+        /// sends it to the host, which relays it to the others. Voice is always star
+        /// relay for now, which keeps NAT behaviour identical to the rest of netcode.
+        /// </summary>
+        public bool SendVoice(ReadOnlySpan<byte> packet)
+        {
+            if (_disposed || packet.Length == 0) return false;
+
+            if (_isHost)
+            {
+                _host?.BroadcastVoice(packet);
+                return _host is not null;
+            }
+
+            return _client?.SendVoice(packet) == true;
         }
 
         /// <summary>Host → one connected player message.</summary>
@@ -731,12 +765,14 @@ namespace V12.Core
             {
                 _host.OnClientConnected -= OnClientConnected;
                 _host.OnClientDisconnected -= OnClientDisconnected;
+                _host.VoiceReceived -= OnHostVoiceReceived;
                 _host.Dispose();
                 _host = null;
             }
 
             if (_client != null)
             {
+                _client.VoiceReceived -= OnClientVoiceReceived;
                 _client.Dispose();
                 _client = null;
             }

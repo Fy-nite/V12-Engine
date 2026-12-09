@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using LiteNetLib;
 using V12.Core.Diagnostics;
 using V12.Core.Networking;
+using V12.Voice;
 
 namespace V12.Core.NetworkCable
 {
@@ -95,6 +96,13 @@ namespace V12.Core.NetworkCable
         public event Action<Exception>? OnStartFailed;
 
         /// <summary>
+        /// Raised on the network poll thread for every voice frame received from a
+        /// client. The host has already relayed it to the other clients by the time
+        /// this fires. Handlers must be thread safe and must not block.
+        /// </summary>
+        public event Action<ReadOnlyMemory<byte>>? VoiceReceived;
+
+        /// <summary>
         /// Create a new network host.
         /// </summary>
         /// <param name="port">Port to listen on.</param>
@@ -122,7 +130,8 @@ namespace V12.Core.NetworkCable
                 _net = new NetManager(this)
                 {
                     DisconnectTimeout = 15000,
-                    MaxConnectAttempts = 5
+                    MaxConnectAttempts = 5,
+                    ChannelsCount = LiteNetWire.ChannelCount,
                 };
                 if (!_net.Start(_port))
                 {
@@ -237,6 +246,67 @@ namespace V12.Core.NetworkCable
 
         // ── INetEventListener ──────────────────────────────────────────────────
         /// <summary>
+        /// Sends one raw voice frame to every connected client except
+        /// <paramref name="excludePlayerId"/> (0 excludes nobody). Called by the host
+        /// for its own microphone and as the relay for a client's frames.
+        /// </summary>
+        public void BroadcastVoice(ReadOnlySpan<byte> packet, long excludePlayerId = 0)
+        {
+            if (_net is null || packet.Length == 0 || packet.Length > VoicePacket.HeaderSize + VoicePacket.MaxPayloadSize)
+                return;
+
+            foreach (var kvp in _peers)
+            {
+                var peer = kvp.Key;
+                if (peer.ConnectionState != ConnectionState.Connected)
+                    continue;
+
+                if (excludePlayerId != 0 &&
+                    _clientPlayerIds.TryGetValue(peer, out long playerId) &&
+                    playerId == excludePlayerId)
+                    continue;
+
+                try
+                {
+                    peer.Send(packet, LiteNetWire.VoiceChannel, DeliveryMethod.Sequenced);
+                }
+                catch
+                {
+                    // A peer that vanished mid-frame is not worth logging at voice rates.
+                }
+            }
+        }
+
+        /// <summary>Sends one raw voice frame to a single client.</summary>
+        public bool SendVoiceTo(long playerId, ReadOnlySpan<byte> packet)
+        {
+            if (_net is null || packet.Length == 0 || packet.Length > VoicePacket.HeaderSize + VoicePacket.MaxPayloadSize)
+                return false;
+
+            foreach (var pair in _clientPlayerIds)
+            {
+                if (pair.Value != playerId)
+                    continue;
+
+                var target = pair.Key;
+                if (target.ConnectionState != ConnectionState.Connected)
+                    return false;
+
+                try
+                {
+                    target.Send(packet, LiteNetWire.VoiceChannel, DeliveryMethod.Sequenced);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Send one message to a specific server-assigned player. Returns false
         /// when that player is not connected.
         /// </summary>
@@ -305,6 +375,43 @@ namespace V12.Core.NetworkCable
         public void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
         {
             using var _zone = V12Profiler.BeginZone("NetworkHost.OnNetworkReceive", V12Profiler.Colors.Runtime);
+
+            // Voice frames are their own raw stream on their own channel. They never
+            // touch MessageDTO, BSON, or the incoming queue: the poll thread parses,
+            // authenticates the speaker, relays, and hands the bytes to the game.
+            if (channel == LiteNetWire.VoiceChannel)
+            {
+                try
+                {
+                    byte[] data = reader.GetRemainingBytes();
+                    if (data.Length > VoicePacket.HeaderSize &&
+                        data.Length <= VoicePacket.HeaderSize + VoicePacket.MaxPayloadSize)
+                    {
+                        long senderId = GetPlayerIdForClient(peer);
+
+                        // Never trust the claimed id: stamp the connection's id so a
+                        // client cannot speak as somebody else.
+                        if (senderId != 0)
+                        {
+                            VoicePacket.TryRewriteSpeakerId(data, (uint)senderId);
+                            BroadcastVoice(data, senderId);
+                        }
+
+                        VoiceReceived?.Invoke(data);
+                    }
+                }
+                catch
+                {
+                    // A malformed voice frame is dropped; it must never kill the poll loop.
+                }
+                finally
+                {
+                    reader.Recycle();
+                }
+
+                return;
+            }
+
             try
             {
                 var message = LiteNetWire.Deserialize(reader.GetRemainingBytes());

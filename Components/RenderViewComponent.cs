@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using V12.Core;
 using V12.Core.Core.Interfaces;
+using V12.Core.Persistence;
 using V12.Rendering;
 
 namespace V12.Components
@@ -15,7 +17,7 @@ namespace V12.Components
     /// screen rectangle; this component supplies the render target contents.
     /// </summary>
     [ComponentEntry("RENDER", "Render View", SingleInstance = true, SortOrder = 5, Icon = "window-maximize")]
-    public class RenderViewComponent : ComponentBase
+    public class RenderViewComponent : ComponentBase, IRemapElementIds, IRemapWorldIds
     {
         public override string Name => "Render View";
         public override string Description => "Camera view rendered into a viewport surface";
@@ -41,6 +43,11 @@ namespace V12.Components
         /// </summary>
         public long CameraId { get; set; }
 
+        /// <summary>Name of a registered user render texture (camera-target mode)
+        /// this view renders into, overriding the UI surface. Empty renders to
+        /// the view's own surface target.</summary>
+        public string RenderTextureName { get; set; } = "";
+
         /// <summary>Layers this view renders. Defaults to the scene layer.</summary>
         public uint LayerMask { get; set; } = RenderLayers.Default;
 
@@ -65,6 +72,20 @@ namespace V12.Components
         /// <summary>Explicit target height in pixels. 0 uses the UI surface rect.</summary>
         public int Height { get; set; }
 
+        public void RemapElementIds(IReadOnlyDictionary<long, long> map)
+        {
+            if (ViewportId != 0 && map.TryGetValue(ViewportId, out long viewport))
+                ViewportId = viewport;
+            if (CameraId != 0 && map.TryGetValue(CameraId, out long camera))
+                CameraId = camera;
+        }
+
+        public void RemapWorldIds(Guid oldWorldId, Guid newWorldId)
+        {
+            if (WorldId == oldWorldId)
+                WorldId = newWorldId;
+        }
+
         public override IWorldElement BuildUI()
         {
             return new Element();
@@ -85,6 +106,7 @@ namespace V12.Components
             {
                 CameraId = long.TryParse(v, out var parsed) ? parsed : 0;
             });
+            inspector.String("Render Texture", () => RenderTextureName, v => RenderTextureName = v ?? "");
             inspector.Enum("Clear", () => Clear, v => Clear = v);
             inspector.String("Clear Color", () => ClearColor, v => ClearColor = v);
             inspector.Bool("Active", () => IsActive, v => IsActive = v);

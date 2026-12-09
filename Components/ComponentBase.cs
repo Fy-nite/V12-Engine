@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using V12.Core;
 using V12.Core.Core.Interfaces;
@@ -14,7 +16,29 @@ namespace V12.Components
     /// </summary>
     public abstract class ComponentBase : IComponent, ISyncValueProvider
     {
+        private static readonly ConcurrentDictionary<Type, bool> UiAffectingTypes = new();
+
         public event Action<IComponent>? OnDirty;
+
+        /// <summary>
+        /// True when changing this component affects the captured UI model rather
+        /// than only the 3D scene. Detected once per concrete type from the
+        /// component's namespace or its <see cref="ComponentEntryAttribute"/>
+        /// category, so UI components do not each need to override a flag.
+        /// </summary>
+        public virtual bool AffectsUi => UiAffectingTypes.GetOrAdd(GetType(), static type =>
+            type.Namespace == "V12.Components.UI"
+            || type.GetCustomAttribute<ComponentEntryAttribute>()?.Category == "UI");
+
+        /// <summary>Invoke the dirty event without reflection. Used by the
+        /// element/component attach path and by <see cref="MarkDirty"/>.</summary>
+        public void NotifyDirty()
+        {
+            if (!IsApplyingRemote)
+            {
+                try { OnDirty?.Invoke(this); } catch { }
+            }
+        }
 
         public long Id { get; set; }
         public long? EntityId { get; set; }
@@ -155,12 +179,17 @@ namespace V12.Components
             // A remote value write through a property setter must not bounce the
             // component snapshot back to the peer that just sent it. The render
             // refresh still runs: only the network dirty signal is suppressed.
-            if (!IsApplyingRemote)
-            {
-                try { OnDirty?.Invoke(this); } catch { }
-            }
-            Core.GameRoot.Instance?.MarkRenderDirty();
+            NotifyDirty();
+
+            if (AffectsUi)
+                Core.GameRoot.Instance?.MarkUiDirty();
+            else
+                Core.GameRoot.Instance?.MarkRenderOnlyDirty();
         }
+
+        /// <summary>Explicit UI invalidation for code paths that change UI state
+        /// outside a dirty-tracked property (list contents, theme, layout).</summary>
+        protected void MarkUiDirty() => Core.GameRoot.Instance?.MarkUiDirty();
 
         /// <summary>
         /// Write a field and mark the component dirty when it changed. This is the
@@ -195,6 +224,17 @@ namespace V12.Components
             field = value;
             MarkDirty();
             return true;
+        }
+
+        /// <summary>
+        /// Allocate a fresh runtime id. A loaded component keeps its authored
+        /// UID but never its old process id, which avoids collisions when a save
+        /// is restored into a live process.
+        /// </summary>
+        public void RenewId()
+        {
+            Id = GenerateId();
+            EntityId = null;
         }
 
         private static long _nextId = 1;

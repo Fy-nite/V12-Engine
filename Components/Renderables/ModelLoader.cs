@@ -53,6 +53,15 @@ namespace V12.Components.Renderables
     public sealed class ModelMeshPart
     {
         public string Name = "";
+
+        /// <summary>Stable index into <see cref="ModelDocument.Parts"/>. A
+        /// persisted <c>StaticMesh</c> stores this instead of the vertices.</summary>
+        public int PartIndex = -1;
+
+        /// <summary>Source mesh index in the Assimp scene, used to attach skin
+        /// weights after the hierarchy has been read.</summary>
+        public int MeshIndex = -1;
+
         public double[] Points = Array.Empty<double>();
         public double[]? Normals;
         public double[]? Uvs;
@@ -63,6 +72,10 @@ namespace V12.Components.Renderables
         /// <summary>True when the source mesh carried no UV set at all, so the
         /// surface has to be projected (triplanar) rather than sampled.</summary>
         public bool NeedsTriplanar;
+
+        /// <summary>True when the mesh carries skin weights and belongs to the
+        /// document's <see cref="ModelDocument.Skeleton"/>.</summary>
+        public bool IsSkinned;
     }
 
     /// <summary>A node in the model's own hierarchy, with its local transform
@@ -84,6 +97,14 @@ namespace V12.Components.Renderables
         public List<ModelMaterial> Materials = new();
         public int DominantMaterialIndex;
 
+        /// <summary>Every mesh part in the document, in hierarchy walk order.
+        /// Persisted mesh components address their geometry by this index.</summary>
+        public List<ModelMeshPart> Parts = new();
+
+        /// <summary>Present when the file carries a skinned mesh. The import
+        /// tree is built from <see cref="SkeletonAsset.Parts"/> in that case.</summary>
+        public SkeletonAsset? Skeleton;
+
         // Flattened output (every node transform baked in).
         public double[] Points = Array.Empty<double>();
         public double[]? Normals;
@@ -100,10 +121,69 @@ namespace V12.Components.Renderables
     /// </summary>
     public static class ModelLoader
     {
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ModelDocument> _cache =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Mount name the extracted-texture cache lives under. The
+        /// resolver maps it to <see cref="TextureCacheRoot"/> once.</summary>
+        public const string TextureCacheMount = "cache";
+
+        /// <summary>Logical prefix written into material texture slots, so a
+        /// world saved on one machine resolves on another.</summary>
+        public const string TextureCacheUriPrefix = "v12://cache/models/v1/textures/";
+
+        /// <summary>Per-user root for extracted embedded textures. The files
+        /// are content-addressed and disposable; deleting the directory is
+        /// safe and the next import regenerates what is missing.</summary>
+        public static string TextureCacheRoot { get; set; } = DefaultTextureCacheRoot();
+
+        private static string DefaultTextureCacheRoot()
+        {
+            string root;
+            if (OperatingSystem.IsWindows())
+            {
+                root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                root = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Library", "Caches");
+            }
+            else
+            {
+                root = Environment.GetEnvironmentVariable("XDG_CACHE_HOME")
+                    ?? Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        ".cache");
+            }
+
+            return Path.Combine(root, "V12", "models", "v1", "textures");
+        }
+
+        /// <summary>Drops every imported document. Call after changing a model
+        /// on disk, reloading a pak, or swapping the asset resolver.</summary>
+        public static void ClearCache() => _cache.Clear();
+
         public static ModelDocument Load(string assetPath)
         {
             string resolvedPath = ResolvePath(assetPath);
+            return _cache.GetOrAdd(resolvedPath, _ => LoadUncached(assetPath, resolvedPath));
+        }
 
+        /// <summary>The geometry of one part, addressed the way a persisted
+        /// <c>StaticMesh</c> addresses it.</summary>
+        public static ModelMeshPart? GetPart(string assetPath, int partIndex)
+        {
+            if (partIndex < 0)
+                return null;
+
+            var document = Load(assetPath);
+            return partIndex < document.Parts.Count ? document.Parts[partIndex] : null;
+        }
+
+        private static ModelDocument LoadUncached(string assetPath, string resolvedPath)
+        {
             using var context = new AssimpContext();
             // Deliberately NOT FlipUVs: glTF is top-left like Godot and Vulkan.
             // V is flipped per-format below. Tangents come from the file's own
@@ -111,7 +191,8 @@ namespace V12.Components.Renderables
             // CalculateTangentSpace is dropped too.
             var scene = context.ImportFile(
                 resolvedPath,
-                PostProcessSteps.Triangulate | PostProcessSteps.JoinIdenticalVertices)
+                PostProcessSteps.Triangulate | PostProcessSteps.JoinIdenticalVertices |
+                PostProcessSteps.LimitBoneWeights)
                 ?? throw new InvalidOperationException(
                     $"Assimp could not import '{assetPath}' (resolved: '{resolvedPath}').");
 
@@ -130,6 +211,10 @@ namespace V12.Components.Renderables
 
             document.Root = ReadNode(scene.RootNode ?? throw new InvalidOperationException(
                 $"Asset '{resolvedPath}' has no root node."), scene, document, flipV);
+
+            // Skinned parts need the hierarchy (bone parents) and the material
+            // list, so they are attached after the static tree is read.
+            document.Skeleton = SkeletalModelImport.Build(scene, document, resolvedPath);
 
             Flatten(document);
             return document;
@@ -161,7 +246,12 @@ namespace V12.Components.Renderables
 
                 var part = ReadMesh(mesh, material, document, flipV);
                 if (part is not null)
+                {
+                    part.MeshIndex = meshIndex;
+                    part.PartIndex = document.Parts.Count;
+                    document.Parts.Add(part);
                     result.Parts.Add(part);
+                }
             }
 
             foreach (var child in node.Children)
@@ -623,17 +713,36 @@ namespace V12.Components.Renderables
                 if (bytes is null || bytes.Length == 0)
                     return null;
 
-                string directory = Path.Combine(Path.GetTempPath(), "v12", "modeltextures");
+                string directory = TextureCacheRoot;
                 Directory.CreateDirectory(directory);
 
                 // Content hash, so the same texture extracted by two models
                 // lands in one file and repeated loads never rewrite it.
-                string hash = Convert.ToHexString(SHA256.HashData(bytes));
-                string path = Path.Combine(directory, hash + GuessExtension(texture, bytes));
+                string hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+                string fileName = hash + GuessExtension(texture, bytes);
+                string path = Path.Combine(directory, fileName);
                 if (!File.Exists(path))
-                    File.WriteAllBytes(path, bytes);
+                {
+                    // Write through a temp file so a concurrent import never
+                    // sees a half-written image.
+                    string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllBytes(temp, bytes);
+                        File.Move(temp, path, overwrite: false);
+                    }
+                    catch (IOException)
+                    {
+                        // Another thread won the race; the final file exists.
+                    }
+                    finally
+                    {
+                        if (File.Exists(temp))
+                            File.Delete(temp);
+                    }
+                }
 
-                return path;
+                return TextureCacheUriPrefix + fileName;
             }
             catch
             {

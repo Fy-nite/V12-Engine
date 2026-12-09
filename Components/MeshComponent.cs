@@ -218,6 +218,8 @@ namespace V12.Components
                     return GenerateSpherePoints(16, 8);
                 case MeshShape.Capsule:
                     return GenerateCapsulePoints(6, 16);
+                case MeshShape.Cylinder:
+                    return GenerateCylinderPoints(24);
                 case MeshShape.Custom:
                     // Custom shape without vertex data — return empty so nothing renders
                     // rather than silently falling back to a box.
@@ -239,6 +241,8 @@ namespace V12.Components
                     return GenerateSphereIndices(16, 8);
                 case MeshShape.Capsule:
                     return GenerateCapsuleIndices(6, 16);
+                case MeshShape.Cylinder:
+                    return GenerateCylinderIndices(24);
                 case MeshShape.Custom:
                     // Custom shape without index data — return empty so nothing renders
                     // rather than silently falling back to box indices.
@@ -248,13 +252,16 @@ namespace V12.Components
             }
         }
 
-        private double[] GenerateMeshUvs()
+        private double[]? GenerateMeshUvs()
         {
             return Shape switch
             {
                 MeshShape.Plane => new double[] { 0, 0, 1, 0, 1, 1, 0, 1 },
                 MeshShape.Sphere => GenerateSphereUvs(16, 8),
                 MeshShape.Capsule => GenerateCapsuleUvs(6, 16),
+                // A cylinder has a side strip and two caps; let the renderer's
+                // planar fallback unwrap it rather than hand it box UVs.
+                MeshShape.Cylinder => null,
                 _ => GenerateBoxUvs(),
             };
         }
@@ -341,6 +348,81 @@ namespace V12.Components
         private uint[] GeneratePlaneIndices()
         {
             return new uint[] { 0, 1, 2, 0, 2, 3 };
+        }
+
+        /// <summary>
+        /// Y-aligned cylinder, matching the physics collider and
+        /// <see cref="Renderables.CylinderMesh"/>. Width and depth are diameters;
+        /// height is the full length.
+        /// </summary>
+        private double[] GenerateCylinderPoints(int slices)
+        {
+            float radius = MathF.Min(_width, _depth) * 0.5f;
+            float h = _height * 0.5f;
+            var points = new System.Collections.Generic.List<double>(slices * 4 * 3 + (slices + 1) * 6);
+
+            for (int i = 0; i < slices; i++)
+            {
+                double a0 = 2 * Math.PI * i / slices;
+                double a1 = 2 * Math.PI * (i + 1) / slices;
+                double x0 = Math.Cos(a0) * radius, z0 = Math.Sin(a0) * radius;
+                double x1 = Math.Cos(a1) * radius, z1 = Math.Sin(a1) * radius;
+
+                points.Add(x0); points.Add(-h); points.Add(z0);
+                points.Add(x1); points.Add(-h); points.Add(z1);
+                points.Add(x1); points.Add(h); points.Add(z1);
+                points.Add(x0); points.Add(h); points.Add(z0);
+            }
+
+            points.Add(0); points.Add(-h); points.Add(0);
+            for (int i = 0; i < slices; i++)
+            {
+                double a = 2 * Math.PI * i / slices;
+                points.Add(Math.Cos(a) * radius); points.Add(-h); points.Add(Math.Sin(a) * radius);
+            }
+
+            points.Add(0); points.Add(h); points.Add(0);
+            for (int i = 0; i < slices; i++)
+            {
+                double a = 2 * Math.PI * i / slices;
+                points.Add(Math.Cos(a) * radius); points.Add(h); points.Add(Math.Sin(a) * radius);
+            }
+
+            return points.ToArray();
+        }
+
+        private uint[] GenerateCylinderIndices(int slices)
+        {
+            var indices = new System.Collections.Generic.List<uint>(slices * 12);
+            uint side = 0;
+            for (uint i = 0; i < slices; i++)
+            {
+                indices.Add(side + i * 4);
+                indices.Add(side + i * 4 + 2);
+                indices.Add(side + i * 4 + 1);
+                indices.Add(side + i * 4);
+                indices.Add(side + i * 4 + 3);
+                indices.Add(side + i * 4 + 2);
+            }
+
+            uint count = (uint)slices;
+            uint bottomCenter = count * 4;
+            for (uint i = 0; i < count; i++)
+            {
+                indices.Add(bottomCenter);
+                indices.Add(bottomCenter + 1 + i);
+                indices.Add(bottomCenter + 1 + (i + 1) % count);
+            }
+
+            uint topCenter = bottomCenter + 1 + count;
+            for (uint i = 0; i < count; i++)
+            {
+                indices.Add(topCenter);
+                indices.Add(topCenter + 1 + (i + 1) % count);
+                indices.Add(topCenter + 1 + i);
+            }
+
+            return indices.ToArray();
         }
 
         private double[] GenerateSpherePoints(int stacks, int slices)

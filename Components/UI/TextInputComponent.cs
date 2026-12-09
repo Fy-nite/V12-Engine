@@ -36,6 +36,16 @@ namespace V12.Components.UI
         /// <summary>Raised when the user submits a new value via the frontend.</summary>
         public event Action<string> OnChanged;
 
+        /// <summary>Raised when the field gains or loses keyboard focus. Hosts
+        /// use it to stop mirroring model values into a field being edited.</summary>
+        public event Action<bool>? OnFocusChanged;
+
+        /// <summary>Called by the frontend on focus change.</summary>
+        public void InvokeFocusChanged(bool focused)
+        {
+            try { OnFocusChanged?.Invoke(focused); } catch { }
+        }
+
         /// <summary>
         /// Called by the frontend when the user has finished editing.
         /// Updates <see cref="Value"/> and fires <see cref="OnChanged"/>.

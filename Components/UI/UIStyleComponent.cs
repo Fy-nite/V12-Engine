@@ -30,6 +30,13 @@ namespace V12.Components.UI
         /// A backend maps this to its own anchoring (e.g. Gum's <c>Anchor</c>).
         /// </summary>
         public string? Anchor { get; set; }
+
+        /// <summary>
+        /// Vertical translation in pixels. Used by scroll hosts to move content
+        /// inside a clipping viewport without changing its layout.
+        /// </summary>
+        public float TranslateY { get; set; }
+
         public override IWorldElement BuildUI()
         {
             return new Element();

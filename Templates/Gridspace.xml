@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <World name="Prototype">
 	<Element name="WorldEnvironment">
 		<EnvironmentComponent mode="SolidColor" skyR="0.500" skyG="0.600" skyB="0.800" ambientR="0.000" ambientG="0.000" ambientB="0.000" ambientEnergy="1.000" skyboxPath="" />
@@ -6,13 +6,13 @@
 	<Element name="MeshInstance3D">
 		<TransformComponent x="0.000" y="0.000" z="0.000" rotation="0.000" rotationX="0.000" rotationY="0.000" rotationZ="0.000" />
 		<Component type="MeshComponent" name="mesh_data" Shape="Plane" Width="1000.000" Height="0.000" Depth="1000.000" />
-		<Component type="MeshRenderer" Mesh="mesh_data" />
+		<Component type="MeshRendererComponent" Mesh="mesh_data" />
 		<MaterialComponent R="1.000" G="1.000" B="1.000" A="1.000" Metallic="0.000" Roughness="1.000" />
 	</Element>
 	<Element name="MeshInstance3D">
 		<TransformComponent x="4.000" y="2.000" z="0.000" rotation="0.000" rotationX="0.000" rotationY="0.000" rotationZ="0.000" />
 		<Component type="MeshComponent" name="mesh_data" Shape="Box" Width="1.000" Height="1.000" Depth="1.000" />
-		<Component type="MeshRenderer" Mesh="mesh_data" />
+		<Component type="MeshRendererComponent" Mesh="mesh_data" />
 	</Element>
 	<Element name="CrouchCast">
 		<TransformComponent x="0.000" y="1.500" z="0.000" rotation="0.000" rotationX="-0.000" rotationY="0.000" rotationZ="0.000" />
@@ -47,37 +47,37 @@
 		<Element name="BackWall">
 			<TransformComponent x="0.054" y="1.000" z="-11.932" rotation="0.000" rotationX="-0.000" rotationY="0.000" rotationZ="0.000" />
 			<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="6.100" Height="2.000" Depth="0.126" />
-			<Component type="MeshRenderer" Mesh="csg_mesh" />
+			<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 			<ColliderComponent Shape="Box" Width="6.100" Height="2.000" Depth="0.126" isTrigger="false" />
 		</Element>
 		<Element name="Roof">
 			<TransformComponent x="0.054" y="2.100" z="-7.995" rotation="0.000" rotationX="-0.000" rotationY="0.000" rotationZ="0.000" />
 			<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="6.100" Height="0.200" Depth="8.000" />
-			<Component type="MeshRenderer" Mesh="csg_mesh" />
+			<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 			<ColliderComponent Shape="Box" Width="6.100" Height="0.200" Depth="8.000" isTrigger="false" />
 		</Element>
 		<Element name="FrontWall">
 			<TransformComponent x="0.004" y="1.000" z="-4.132" rotation="0.000" rotationX="-0.000" rotationY="0.000" rotationZ="0.000" />
 			<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="6.000" Height="2.000" Depth="0.126" />
-			<Component type="MeshRenderer" Mesh="csg_mesh" />
+			<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 			<ColliderComponent Shape="Box" Width="6.000" Height="2.000" Depth="0.126" isTrigger="false" />
 			<Element name="Door">
 				<TransformComponent x="-0.100" y="0.800" z="-4.132" rotation="0.000" rotationX="-0.000" rotationY="0.000" rotationZ="0.000" />
 				<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="1.700" Height="1.600" Depth="0.126" />
-				<Component type="MeshRenderer" Mesh="csg_mesh" />
+				<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 				<ColliderComponent Shape="Box" Width="1.700" Height="1.600" Depth="0.126" isTrigger="false" />
 			</Element>
 		</Element>
 		<Element name="RightWall">
 			<TransformComponent x="3.041" y="1.000" z="-7.938" rotation="-90.000" rotationX="-0.000" rotationY="-90.000" rotationZ="0.000" />
 			<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="7.864" Height="2.000" Depth="0.126" />
-			<Component type="MeshRenderer" Mesh="csg_mesh" />
+			<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 			<ColliderComponent Shape="Box" Width="7.864" Height="2.000" Depth="0.126" isTrigger="false" />
 		</Element>
 		<Element name="CSGBox3D4">
 			<TransformComponent x="-2.959" y="1.000" z="-7.920" rotation="-90.000" rotationX="-0.000" rotationY="-90.000" rotationZ="0.000" />
 			<Component type="MeshComponent" name="csg_mesh" Shape="Box" Width="7.900" Height="2.000" Depth="0.126" />
-			<Component type="MeshRenderer" Mesh="csg_mesh" />
+			<Component type="MeshRendererComponent" Mesh="csg_mesh" />
 			<ColliderComponent Shape="Box" Width="7.900" Height="2.000" Depth="0.126" isTrigger="false" />
 		</Element>
 	</Element>
@@ -203,16 +203,16 @@ NVIDIA GeForce RTX 1234, 123.45.67" fontSize="0.000" />
 				<Element name="Settings">
 					<LabelComponent text="Project Version: 1.2.3
 Rendering Method: Forward+
-Window: 1234×567, Viewport: 1234×567
-3D Scale (FSR 1.0): 100% = 1234×567
-3D Antialiasing: TAA + 2× MSAA + FXAA
+Window: 1234Ã—567, Viewport: 1234Ã—567
+3D Scale (FSR 1.0): 100% = 1234Ã—567
+3D Antialiasing: TAA + 2Ã— MSAA + FXAA
 SSR: 123 Steps
 SSAO: On
 SSIL: On
 SDFGI: 1 Cascades
 Glow: On
 Volumetric Fog: On
-2D Antialiasing: 2× MSAA" fontSize="0.000" />
+2D Antialiasing: 2Ã— MSAA" fontSize="0.000" />
 				</Element>
 			</Element>
 		</Element>

@@ -18,6 +18,7 @@ namespace V12.Core.Rendering
         Image,
         Icon,
         Rect,
+        PieMenu,
         HLayout,
         VLayout,
         Viewport,
@@ -34,7 +35,9 @@ namespace V12.Core.Rendering
         Dropdown,
         Separator,
         Spinner,
+        FileDialog,
         NodeGraph,
+        AxisGizmo,
         Unknown,
     }
 
@@ -80,6 +83,10 @@ namespace V12.Core.Rendering
         public float CornerRadius;
         public float Spacing;
         public float Padding;
+        public bool Absolute;
+        public float OffsetX, OffsetY;
+        public float BorderWidth;
+        public string BorderColor = "";
 
         public float MinWidth = -1f, PreferredWidth = -1f, FlexibleWidth;
         public float MinHeight = -1f, PreferredHeight = -1f, FlexibleHeight;
@@ -107,6 +114,9 @@ namespace V12.Core.Rendering
 
         /// <summary>Anchor within the parent from <c>UIStyleComponent.Anchor</c> (e.g. "center"). Empty = flow layout.</summary>
         public string Anchor = "";
+
+        /// <summary>Vertical translation from <c>UIStyleComponent.TranslateY</c>.</summary>
+        public float TranslateY;
 
         // ── Value widgets ───────────────────────────────────────────────────
         public float Value;
@@ -142,6 +152,10 @@ namespace V12.Core.Rendering
         public float SplitRatio = 0.5f;
         /// <summary>Dock area inset in pixels.</summary>
         public float DockPadding;
+
+        /// <summary>Extra inset of the dock area from each screen edge, in pixels.
+        /// Lets a shell reserve a menu bar / toolbar / status strip.</summary>
+        public float InsetTop, InsetBottom, InsetLeft, InsetRight;
         public bool AllowSplitting = true;
         public bool AllowFloating = true;
         public float FloatingX, FloatingY, FloatingWidth = 520f, FloatingHeight = 360f;
@@ -171,8 +185,53 @@ namespace V12.Core.Rendering
         /// <summary>PropertyGrid nesting depth.</summary>
         public int Depth;
 
+        /// <summary>Axis gizmo directions: X.xy, Y.xy, Z.xy in screen space.</summary>
+        public float[] GizmoAxes = System.Array.Empty<float>();
+        public float GizmoRadius = 26f;
+
+        // ── Pie menu ─────────────────────────────────────────────────────────
+        /// <summary>One fill colour per sector, in item order.</summary>
+        public List<string> PieColors = new();
+        public int PieSelectedIndex;
+        public float PieStartAngleDegrees = -90f;
+        public float PieGapDegrees = 3f;
+        public float PieCornerRadius = 12f;
+        public float PieInnerRadius = 0.56f;
+        public float PieOuterRadius = 1f;
+        public string PieSelectedColor = "";
+        public string PieSliceColor = "";
+        public string PieBorderColor = "";
+        public string PieSelectedBorderColor = "";
+        public float PieSelectedBorderWidth;
+
+        // ── Origami file dialog ─────────────────────────────────────────────
+        /// <summary>0 = open, 1 = save, 2 = select folder.</summary>
+        public int DialogMode;
+        /// <summary>Directory the browser starts in ("" = platform default).</summary>
+        public string StartPath = "";
+        /// <summary>Extension suffixes, e.g. ".txt".</summary>
+        public List<string> Filters = new();
+        /// <summary>Labels matching <see cref="Filters"/>.</summary>
+        public List<string> FilterLabels = new();
+        /// <summary>Increments on every open/cancel request from the component.</summary>
+        public long DialogRequestId;
+        /// <summary>True when the latest request is a cancel.</summary>
+        public bool DialogCancel;
+        /// <summary>Draw the browser inline instead of as a modal overlay.</summary>
+        public bool DialogInline;
+        /// <summary>Last chosen path; empty when nothing was chosen.</summary>
+        public string DialogResult = "";
+        /// <summary>Invoked with the chosen path, or null on cancel.</summary>
+        public Action<string?>? OnDialogResult;
+
         // ── Interaction sinks (the backend invokes these) ───────────────────
         public Action? OnClick;
+        public Action<float>? OnScroll;
+        /// <summary>Text input focus change (true = focused).</summary>
+        public Action<bool>? OnInputFocusChanged;
+        /// <summary>Scroll metrics for a drawn scrollbar.</summary>
+        public int ScrollItems, ScrollVisible, ScrollOffset;
+        public bool ShowScrollBar;
         public Action<float>? OnValueChanged;
         public Action<bool>? OnToggled;
         public Action<string>? OnTextChanged;

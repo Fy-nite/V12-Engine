@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -19,7 +19,7 @@ namespace V12.Core.References
     /// Components:
     ///   Door B#PortalComponent first component of that type on the element
     ///   Door B#frame           component by its name attribute
-    ///   Door B#MeshRenderer[2] second component of that type
+    ///   Door B#MeshRendererComponent[2] second component of that type
     /// </summary>
     public static class ReferenceSelector
     {

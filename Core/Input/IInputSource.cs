@@ -81,5 +81,11 @@ namespace V12.Core.Input
         public const int Right = 0x10000A;
         public const int Up = 0x10000B;
         public const int Down = 0x10000C;
+        public const int Delete = 0x10000D;
+        public const int Insert = 0x10000E;
+        public const int Home = 0x10000F;
+        public const int End = 0x100010;
+        public const int PageUp = 0x100011;
+        public const int PageDown = 0x100012;
     }
 }
