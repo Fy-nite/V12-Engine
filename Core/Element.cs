@@ -389,6 +389,11 @@ namespace V12.Core
                 // component and throws on delegate-bearing types (e.g. UIButton).
                 var tracker = GameRoot.Instance?.Registry.Get<DirtyTracker>("DirtyTracker");
                 tracker?.TrackComponent(component, this);
+
+                // Session replication uses a per-session DirtyTracker that is
+                // NOT the one in the registry, so a component added at runtime
+                // never reached peers in session mode. Notify those too.
+                GameRoot.Instance?.TrackComponentForSessions(this, component);
                 component.RaiseDirty();
             }
             finally { world?.Lock.ExitWriteLock(); }
@@ -418,6 +423,7 @@ namespace V12.Core
 
             // Broadcast the removal to peers (host only) so remote copies drop it too.
             tracker?.NotifyComponentRemoved(this, component);
+            GameRoot.Instance?.RemoveComponentForSessions(this, component);
             component.OnDetach(this);
             try { component.OnDestroy(); } catch { }
 

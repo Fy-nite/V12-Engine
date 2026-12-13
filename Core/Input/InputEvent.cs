@@ -18,6 +18,22 @@ namespace V12.Core.Input
         public int Device { get; set; }
         public float Value { get; set; } = 0f; // axis or analog magnitude
         public System.Numerics.Vector2 Pointer { get; set; }
+        /// <summary>
+        /// Pointer position normalised to the drawable surface (0..1), so a
+        /// gameplay tool does not have to know the UI design size.
+        /// </summary>
+        public System.Numerics.Vector2 PointerNormalized { get; set; }
+        /// <summary>Device that produced the pointer event.</summary>
+        public InputPointerKind PointerKind { get; set; } = InputPointerKind.Mouse;
+        /// <summary>
+        /// Pen pressure in 0..1. Mouse and touch events use 1. A pen hovering
+        /// above the surface reports 0.
+        /// </summary>
+        public float Pressure { get; set; } = 1f;
+        /// <summary>Pen tilt, passed through from the host (device units).</summary>
+        public System.Numerics.Vector2 Tilt { get; set; }
+        /// <summary>True when the pen is inverted to its eraser end.</summary>
+        public bool PenInverted { get; set; }
         public PointerButton Button { get; set; }
         public char Character { get; set; }
         public bool IsPressed { get; set; }

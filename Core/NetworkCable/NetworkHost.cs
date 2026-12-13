@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -20,11 +21,16 @@ namespace V12.Core.NetworkCable
     /// </summary>
     public class NetworkHost : IDisposable, INetEventListener
     {
+        private readonly IPAddress _bindAddress;
         private readonly int _port;
         private readonly NetworkCables _cables;
         private NetManager? _net;
         private readonly ConcurrentDictionary<NetPeer, bool> _peers = new ConcurrentDictionary<NetPeer, bool>();
         private readonly ConcurrentDictionary<NetPeer, long> _clientPlayerIds = new ConcurrentDictionary<NetPeer, long>();
+        // Monotonic and never recycled: player ids appear in authority grants,
+        // voice packets and client command envelopes that can still be in flight
+        // when a peer disconnects. Reusing an id would let a late packet apply to
+        // the next peer that happens to get it.
         private long _nextPlayerId = 1000; // Start at 1000 to avoid collision with local IDs
         private CancellationTokenSource? _cts;
         private readonly object _pollLock = new object();
@@ -36,6 +42,10 @@ namespace V12.Core.NetworkCable
         public static bool DebugMode { get; set; } = false;
 
         public bool IsRunning { get; private set; }
+
+        /// <summary>Local address the UDP socket binds to. <see cref="IPAddress.Any"/> is every IPv4 interface.</summary>
+        public IPAddress BindAddress => _bindAddress;
+
         public int Port => _port;
 
         public int ClientCount
@@ -46,6 +56,22 @@ namespace V12.Core.NetworkCable
                 foreach (var kvp in _peers)
                     if (kvp.Key.ConnectionState == ConnectionState.Connected) count++;
                 return count;
+            }
+        }
+
+        /// <summary>
+        /// Server-assigned ids of the peers currently connected to this host.
+        /// The host's own <see cref="HostPlayerId"/> is not included.
+        /// </summary>
+        public IReadOnlyCollection<long> ConnectedPlayerIds
+        {
+            get
+            {
+                var ids = new List<long>();
+                foreach (var pair in _clientPlayerIds)
+                    if (pair.Key.ConnectionState == ConnectionState.Connected)
+                        ids.Add(pair.Value);
+                return ids;
             }
         }
 
@@ -103,17 +129,63 @@ namespace V12.Core.NetworkCable
         public event Action<ReadOnlyMemory<byte>>? VoiceReceived;
 
         /// <summary>
-        /// Create a new network host.
+        /// Create a network host listening on every interface.
         /// </summary>
         /// <param name="port">Port to listen on.</param>
         /// <param name="cables">NetworkCables instance to use. If null, uses NetworkCables.Default.</param>
         public NetworkHost(int port, NetworkCables? cables = null)
+            : this(IPAddress.Any, port, cables)
         {
+        }
+
+        /// <summary>
+        /// Create a network host listening on one local address.
+        /// </summary>
+        /// <param name="bindAddress">
+        /// Address to bind. <see cref="IPAddress.Any"/> (0.0.0.0) is every IPv4
+        /// interface; a specific address only accepts traffic arriving on it.
+        /// </param>
+        /// <param name="port">Port to listen on.</param>
+        /// <param name="cables">NetworkCables instance to use. If null, uses NetworkCables.Default.</param>
+        public NetworkHost(IPAddress bindAddress, int port, NetworkCables? cables = null)
+        {
+            _bindAddress = bindAddress ?? IPAddress.Any;
             _port = port;
             _cables = cables ?? NetworkCables.Default;
             // Reserve the first slot of the server namespace for the host itself so the
             // host's PlayerSync can never collide with a client's local element ID.
             HostPlayerId = Interlocked.Increment(ref _nextPlayerId);
+        }
+
+        /// <summary>
+        /// Resolves a bind address from the launch switches: an IP literal, a
+        /// host name, <c>localhost</c>, or <c>any</c>/<c>*</c>/empty for every
+        /// interface. Throws when a name cannot be resolved, so a typo fails
+        /// loudly instead of silently listening somewhere else.
+        /// </summary>
+        public static IPAddress ResolveBindAddress(string? value)
+        {
+            string text = (value ?? string.Empty).Trim().Trim('[', ']');
+            if (text.Length == 0 ||
+                string.Equals(text, "any", StringComparison.OrdinalIgnoreCase) ||
+                text == "*")
+                return IPAddress.Any;
+
+            if (string.Equals(text, "localhost", StringComparison.OrdinalIgnoreCase))
+                return IPAddress.Loopback;
+
+            if (IPAddress.TryParse(text, out IPAddress? literal))
+                return literal;
+
+            IPAddress[] addresses = Dns.GetHostAddresses(text);
+            foreach (IPAddress address in addresses)
+                if (address.AddressFamily == AddressFamily.InterNetwork)
+                    return address;
+
+            if (addresses.Length > 0)
+                return addresses[0];
+
+            throw new ArgumentException($"Could not resolve bind address '{value}'.", nameof(value));
         }
 
         /// <summary>
@@ -133,16 +205,39 @@ namespace V12.Core.NetworkCable
                     MaxConnectAttempts = 5,
                     ChannelsCount = LiteNetWire.ChannelCount,
                 };
-                if (!_net.Start(_port))
+
+                bool started;
+                if (_bindAddress.Equals(IPAddress.Any) || _bindAddress.Equals(IPAddress.IPv6Any))
                 {
-                    Console.WriteLine($"[NetworkHost] FAILED to start on port {_port}: bind failed.");
+                    // Every interface: LiteNetLib's own default (IPv4 any, plus
+                    // its IPv6 socket when enabled on this machine).
+                    started = _net.Start(_port);
+                }
+                else if (_bindAddress.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    _net.IPv6Enabled = true;
+                    // LiteNetLib always opens an IPv4 socket too; pin that one to
+                    // loopback so an IPv6-only bind does not widen to 0.0.0.0.
+                    started = _net.Start(IPAddress.Loopback, _bindAddress, _port);
+                }
+                else
+                {
+                    // One IPv4 address only: no IPv6 socket, so nothing else on
+                    // this machine answers on the port.
+                    _net.IPv6Enabled = false;
+                    started = _net.Start(_bindAddress, IPAddress.IPv6Any, _port);
+                }
+
+                if (!started)
+                {
+                    Console.WriteLine($"[NetworkHost] FAILED to start on {_bindAddress}:{_port}: bind failed.");
                     Console.WriteLine($"[NetworkHost] Is another process already using port {_port}? Try: netstat -ano | findstr {_port}");
-                    try { OnStartFailed?.Invoke(new InvalidOperationException($"Failed to bind UDP port {_port}")); } catch { }
+                    try { OnStartFailed?.Invoke(new InvalidOperationException($"Failed to bind UDP {_bindAddress}:{_port}")); } catch { }
                     return Task.CompletedTask;
                 }
 
                 IsRunning = true;
-                Console.WriteLine($"[NetworkHost] Listening (UDP/LiteNetLib) on port {_port}");
+                Console.WriteLine($"[NetworkHost] Listening (UDP/LiteNetLib) on {_bindAddress}:{_port}");
 
                 // Subscribe to outgoing messages
                 _cables.OnMessageSending += BroadcastMessage;
@@ -153,7 +248,7 @@ namespace V12.Core.NetworkCable
             catch (Exception ex)
             {
                 IsRunning = false;
-                Console.WriteLine($"[NetworkHost] FAILED to start on port {_port}: {ex.GetType().Name}: {ex.Message}");
+                Console.WriteLine($"[NetworkHost] FAILED to start on {_bindAddress}:{_port}: {ex.GetType().Name}: {ex.Message}");
                 try { OnStartFailed?.Invoke(ex); } catch { }
             }
 
@@ -167,18 +262,32 @@ namespace V12.Core.NetworkCable
             {
                 if (_pollStarted) return;
                 _pollStarted = true;
+
+                // Capture the token for THIS run: reading the mutable _cts field
+                // let a stopped loop survive into the next Start and poll the new
+                // NetManager from two threads (or never poll it at all).
+                var cts = _cts;
                 _ = Task.Run(() =>
                 {
                     V12Profiler.SetThreadName("V12 NetHost Poll");
-                    while (_cts != null && !_cts.IsCancellationRequested)
+                    try
                     {
-                        using var _pollZone = V12Profiler.BeginZone("NetworkHost.PollEvents", V12Profiler.Colors.Runtime);
-                        try { _net?.PollEvents(); }
-                        catch (Exception ex)
+                        while (cts != null && !cts.IsCancellationRequested)
                         {
-                            if (DebugMode) Console.WriteLine($"[NetworkHost] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                            using var _pollZone = V12Profiler.BeginZone("NetworkHost.PollEvents", V12Profiler.Colors.Runtime);
+                            try { _net?.PollEvents(); }
+                            catch (Exception ex)
+                            {
+                                if (DebugMode) Console.WriteLine($"[NetworkHost] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                            }
+                            Thread.Sleep(5);
                         }
-                        Thread.Sleep(5);
+                    }
+                    finally
+                    {
+                        // Only once this loop has genuinely ended may another one
+                        // start, so a Stop/Start cycle is reusable.
+                        lock (_pollLock) { _pollStarted = false; }
                     }
                 });
             }

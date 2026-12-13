@@ -26,6 +26,8 @@ namespace V12.Core.Input
         {
             PressedKeys = new HashSet<int>(),
             WindowActive = true,
+            PointerKind = InputPointerKind.Unknown,
+            PointerPressure = 1f,
         };
         int _lastPadDevice = -1;
 
@@ -82,6 +84,11 @@ namespace V12.Core.Input
                 return new InputSnapshot
                 {
                     MousePosition = _snapshot.MousePosition,
+                    PointerNormalized = _snapshot.PointerNormalized,
+                    PointerKind = _snapshot.PointerKind,
+                    PointerPressure = _snapshot.PointerPressure,
+                    PointerTilt = _snapshot.PointerTilt,
+                    PenInverted = _snapshot.PenInverted,
                     LeftDown = _snapshot.LeftDown,
                     RightDown = _snapshot.RightDown,
                     MiddleDown = _snapshot.MiddleDown,
@@ -164,6 +171,7 @@ namespace V12.Core.Input
                 {
                     case InputEventType.PointerMove:
                         _snapshot.MousePosition = evt.Pointer;
+                        RecordPointer(evt);
                         break;
 
                     case InputEventType.ButtonDown:
@@ -185,6 +193,7 @@ namespace V12.Core.Input
                         else if (evt.Button != PointerButton.None)
                         {
                             _snapshot.MousePosition = evt.Pointer;
+                            RecordPointer(evt);
                             switch (evt.Button)
                             {
                                 case PointerButton.Left: _snapshot.LeftDown = down; break;
@@ -208,6 +217,16 @@ namespace V12.Core.Input
                         break;
                 }
             }
+        }
+
+        /// <summary>Caller holds <see cref="_snapshotLock"/>.</summary>
+        private void RecordPointer(InputEvent evt)
+        {
+            _snapshot.PointerNormalized = evt.PointerNormalized;
+            _snapshot.PointerKind = evt.PointerKind;
+            _snapshot.PointerPressure = Math.Clamp(evt.Pressure, 0f, 1f);
+            _snapshot.PointerTilt = evt.Tilt;
+            _snapshot.PenInverted = evt.PenInverted;
         }
 
         /// <summary>Caller holds <see cref="_snapshotLock"/>.</summary>

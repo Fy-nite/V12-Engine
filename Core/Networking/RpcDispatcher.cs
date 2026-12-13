@@ -43,22 +43,38 @@ namespace V12.Core.Networking
 
         private static void Send(GameRoot root, RpcCallDTO dto, object[]? args)
         {
-            if (root?.Cables == null) return;
+            if (root == null) return;
+
+            // Prefer the active transport bridge. The session stack keeps its
+            // cables per session and registers no NetworkHost/NetworkClient, so
+            // the legacy probe below would always say "no peers" there and drop
+            // every RPC (including button presses) silently.
+            var bridge = root.Registry?.Get<INetworkPeerLink>("NetworkPeerLink");
 
             // No connected peer (single-player / headless): nothing to broadcast to, and the
             // payload can't be serialized without a transport-configured BSON context. The
             // caller has already applied the effect locally.
-            if (!HasConnectedPeer(root)) return;
+            if (bridge != null ? !bridge.HasPeers : !HasConnectedPeer(root)) return;
 
             if (args != null && args.Length > 0)
             {
                 try { dto.ArgsData = ((object)args).ToBson(); }
                 catch (Exception ex) { Console.WriteLine($"[Rpc] Failed to serialize args for '{dto.Method}': {ex.Message}"); }
             }
-            root.Cables.SendData(new MessageDTO(new Uri("networkcables://client"), AncientCompressor.Compress(dto))
+
+            var message = new MessageDTO(new Uri("networkcables://client"), AncientCompressor.Compress(dto))
             {
                 MessageType = MessageType.RpcCall
-            });
+            };
+
+            if (bridge != null)
+            {
+                try { bridge.Send(message); }
+                catch (Exception ex) { Console.WriteLine($"[Rpc] Send failed for '{dto.Method}': {ex.Message}"); }
+                return;
+            }
+
+            root.Cables?.SendData(message);
         }
 
         /// <summary>Receive-side: run the call locally on the matching element (no-op if absent).</summary>

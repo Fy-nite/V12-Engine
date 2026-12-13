@@ -146,8 +146,45 @@ namespace V12.Core.GamePak
             Log.Information("Found {Count} DLL(s) in '{Directory}'", dlls.Length, directory);
 
             int loaded = 0, skipped = 0;
+            string fullDirectory = Path.GetFullPath(directory);
+            string directoryPrefix = Path.TrimEndingDirectorySeparator(fullDirectory) + Path.DirectorySeparatorChar;
             foreach (var dll in dlls)
             {
+                string simpleName = Path.GetFileNameWithoutExtension(dll);
+
+                // Dependencies the host already provides (for example a module
+                // installed in the renderer slot and also packed beside the
+                // game) have the same identity as the host copy. Loading the
+                // path again throws "assembly with same name is already
+                // loaded", so reuse the loaded instance. A copy that lives in
+                // this directory is pak-owned and still gets scanned.
+                var existing = AssemblyFinder?.Invoke(simpleName)
+                    ?? AppDomain.CurrentDomain.GetAssemblies()
+                        .FirstOrDefault(a => string.Equals(a.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase));
+                if (existing is not null)
+                {
+                    bool fromThisDirectory = existing.Location is { Length: > 0 } location &&
+                        Path.GetFullPath(location).StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase);
+                    if (!fromThisDirectory)
+                        continue;
+
+                    try
+                    {
+                        var count = LoadFromAssembly(existing);
+                        if (count > 0)
+                        {
+                            loaded += count;
+                            Log.Information("Assembly '{Name}' contributed {Count} gamepak(s)", existing.GetName().Name, count);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        skipped++;
+                        Log.Warning(ex, "Skipping '{FileName}' — failed to scan loaded assembly", Path.GetFileName(dll));
+                    }
+                    continue;
+                }
+
                 try
                 {
                     Log.Debug("Loading assembly: '{Path}'", dll);

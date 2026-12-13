@@ -22,6 +22,21 @@ namespace V12.Core.Input
         /// <summary>Mouse position in window/screen space.</summary>
         public Vector2 MousePosition;
 
+        /// <summary>Pointer position normalised to the drawable surface (0..1).</summary>
+        public Vector2 PointerNormalized;
+
+        /// <summary>Device that produced the latest pointer event.</summary>
+        public InputPointerKind PointerKind;
+
+        /// <summary>Latest pen pressure, 0..1. Mouse and touch report 1.</summary>
+        public float PointerPressure;
+
+        /// <summary>Latest pen tilt, passed through from the host.</summary>
+        public Vector2 PointerTilt;
+
+        /// <summary>True when the pen is using its eraser end.</summary>
+        public bool PenInverted;
+
         /// <summary>Primary buttons.</summary>
         public bool LeftDown;
         public bool RightDown;

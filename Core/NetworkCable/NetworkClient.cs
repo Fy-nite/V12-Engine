@@ -155,18 +155,30 @@ namespace V12.Core.NetworkCable
             {
                 if (_pollStarted) return;
                 _pollStarted = true;
+
+                // Same as the host: bind this loop to the token of its own run so
+                // a Stop/Start cycle cannot leave two pollers on one NetManager
+                // (or none at all after a reconnect).
+                var cts = _cts;
                 _ = Task.Run(() =>
                 {
                     V12Profiler.SetThreadName("V12 NetClient Poll");
-                    while (_cts != null && !_cts.IsCancellationRequested)
+                    try
                     {
-                        using var _pollZone = V12Profiler.BeginZone("NetworkClient.PollEvents", V12Profiler.Colors.Runtime);
-                        try { _net?.PollEvents(); }
-                        catch (Exception ex)
+                        while (cts != null && !cts.IsCancellationRequested)
                         {
-                            Console.WriteLine($"[NetworkClient] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                            using var _pollZone = V12Profiler.BeginZone("NetworkClient.PollEvents", V12Profiler.Colors.Runtime);
+                            try { _net?.PollEvents(); }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine($"[NetworkClient] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                            }
+                            Thread.Sleep(5);
                         }
-                        Thread.Sleep(5);
+                    }
+                    finally
+                    {
+                        lock (_pollLock) { _pollStarted = false; }
                     }
                 });
             }

@@ -391,6 +391,53 @@ namespace V12.Core
             return results;
         }
 
+        /// <summary>
+        /// Keep every simulating session's own tracker aware of a component added
+        /// at runtime. Session replication deliberately owns a separate
+        /// <c>DirtyTracker</c> per session (not the one in the registry), so the
+        /// registry lookup in <c>Element.AddComponent</c> alone left runtime
+        /// components unreplicated in session mode.
+        /// </summary>
+        internal void TrackComponentForSessions(IWorldElement owner, IComponent component)
+        {
+            try
+            {
+                var world = GetWorldForElement(owner);
+                if (world == null) return;
+                foreach (var session in WorldManager.Sessions)
+                {
+                    if (!ReferenceEquals(session.World, world)) continue;
+                    if (session.Authority == WorldAuthority.Remote) continue;
+                    session.Dirty.TrackComponent(component, owner);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "TrackComponentForSessions failed for {Component}", component?.Name);
+            }
+        }
+
+        /// <summary>Session-tracker twin of the registry tracker's removal broadcast.</summary>
+        internal void RemoveComponentForSessions(IWorldElement owner, IComponent component)
+        {
+            try
+            {
+                var world = GetWorldForElement(owner);
+                if (world == null) return;
+                foreach (var session in WorldManager.Sessions)
+                {
+                    if (!ReferenceEquals(session.World, world)) continue;
+                    if (session.Authority == WorldAuthority.Remote) continue;
+                    session.Dirty.UntrackComponent(component);
+                    session.Dirty.NotifyComponentRemoved(owner, component);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "RemoveComponentForSessions failed for {Component}", component?.Name);
+            }
+        }
+
         /// <summary>Determine which world an element belongs to by checking its root.</summary>
         public World? GetWorldForElement(IWorldElement element)
         {
@@ -597,6 +644,11 @@ namespace V12.Core
             // Game-side audio bridge. It resolves "IAudioEngine" when Initialize runs;
             // hosts register their backend before calling GameRoot.Initialize().
             Registry.Register("AudioSystem", new V12.Core.Audio.AudioSystem());
+
+            // C# DSP overlay. Managed sources render in managed code and feed one
+            // native stream channel per bus, so native bus gain/mute/solo and the
+            // master still apply without touching the backend's DSP.
+            Registry.Register("ManagedAudioSystem", new V12.Core.Audio.ManagedAudioSystem());
 
             // Networked voice. It resolves "AudioSystem" and "IAudioEngine" when it
             // initializes, and stays idle until a world session has a NetworkWorldLink
@@ -1040,6 +1092,7 @@ namespace V12.Core
             {
                 node.Kind = UIWidgetKind.Button;
                 node.Text = button.Label;
+                node.ExtrusionDepth = button.ExtrusionDepth;
                 node.OnClick = button.InvokeClick;
                 return node;
             }
@@ -1121,6 +1174,9 @@ namespace V12.Core
                 node.BorderWidth = rect.BorderWidth;
                 node.BorderColor = rect.BorderColor;
                 node.OnClick = rect.OnClick;
+                node.OnDragStart = rect.OnDragStart;
+                node.OnDragging = rect.OnDragging;
+                node.OnDragEnd = rect.OnDragEnd;
                 return node;
             }
             // Viewport must win over plain layout components: an element like an editor's

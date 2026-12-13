@@ -21,6 +21,17 @@ namespace V12.Components.UI
         public string Label { get; set; } = "Button";
 
         /// <summary>
+        /// Extrusion depth in pixels (0 = flat, the default). Backends that
+        /// support it draw a hard offset "shadowblip" wall below the face and
+        /// sink the face by this amount while pressed, so the button reads as
+        /// a chunky physical key. Only applies to the default (accent) button
+        /// style; flat/selected/ghost buttons ignore it. The wall is drawn
+        /// below the button's layout box (like a CSS shadow), so leave room
+        /// underneath extruded buttons in a stack.
+        /// </summary>
+        public float ExtrusionDepth { get; set; }
+
+        /// <summary>
         /// Named action invoked when the button is clicked and no
         /// <see cref="OnClick"/> delegate is attached. Register the handler with
         /// <c>UiActions.Register("name", ...)</c>. This is what lets WorldML wire

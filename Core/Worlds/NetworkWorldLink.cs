@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using V12.Core.Core.Interfaces;
 using V12.Core.NetworkCable;
 using V12.Core.Networking;
@@ -26,6 +27,13 @@ namespace V12.Core
         public WorldSession Session => _session;
         public bool IsHost => _isHost;
         public long HostPlayerId => _host?.HostPlayerId ?? 0;
+
+        /// <summary>Address this link listens on when hosting; null for a client.</summary>
+        public IPAddress? BindAddress => _host?.BindAddress;
+
+        /// <summary>Connected client player ids on a host; empty on a client.</summary>
+        public IReadOnlyCollection<long> ConnectedPlayers
+            => _host?.ConnectedPlayerIds ?? Array.Empty<long>();
 
         /// <summary>
         /// When true (the default), the host forwards a client's
@@ -93,13 +101,28 @@ namespace V12.Core
             session.Link = this;
         }
 
-        /// <summary>Start a world host that listens on <paramref name="port"/>.</summary>
+        /// <summary>Start a world host listening on <paramref name="port"/> on every interface.</summary>
         public static NetworkWorldLink Host(WorldSession session, int port)
+            => Host(session, IPAddress.Any, port);
+
+        /// <summary>
+        /// Start a world host listening only on <paramref name="bindAddress"/>.
+        /// <see cref="IPAddress.Any"/> is every IPv4 interface.
+        /// </summary>
+        public static NetworkWorldLink Host(WorldSession session, IPAddress bindAddress, int port)
         {
             var link = new NetworkWorldLink(session, isHost: true);
-            link.StartHost(port);
+            link.StartHost(bindAddress, port);
             return link;
         }
+
+        /// <summary>
+        /// Start a world host listening only on <paramref name="bindAddress"/>
+        /// (an IP literal, host name, or <c>any</c> for every interface).
+        /// See <see cref="NetworkHost.ResolveBindAddress"/>.
+        /// </summary>
+        public static NetworkWorldLink Host(WorldSession session, string bindAddress, int port)
+            => Host(session, NetworkHost.ResolveBindAddress(bindAddress), port);
 
         /// <summary>Connect a client session to a world host.</summary>
         public static NetworkWorldLink Connect(WorldSession session, string host, int port)
@@ -109,11 +132,11 @@ namespace V12.Core
             return link;
         }
 
-        private void StartHost(int port)
+        private void StartHost(IPAddress bindAddress, int port)
         {
             _session.Authority = WorldAuthority.Hosted;
 
-            _host = new NetworkHost(port, _session.Cables);
+            _host = new NetworkHost(bindAddress, port, _session.Cables);
 
             // The host's writer identity is its server-assigned player id, so
             // host writes have a stable stamp that clients can order against.
@@ -157,22 +180,63 @@ namespace V12.Core
                 "World '{World}' accepted client {PlayerId} ({Count} connected)",
                 _session.World.WorldName, playerId, _session.PlayersConnected);
 
-            SendSnapshot();
-            ClientJoined?.Invoke(playerId);
+            // This callback runs on the LiteNetLib poll thread. Compressing the
+            // snapshot there walked the world tree while the game thread was
+            // mutating it (torn reads, collection-modified throws whose failure
+            // was swallowed by the host, leaving a silent half-join). Move the
+            // whole join burst onto the game thread, after the current update.
+            _session.World.EnqueueAfterUpdate(() => SendJoinBurst(playerId));
+        }
 
-            // The snapshot carries component state, so a late joiner already has
-            // most values. Send one full keyframe anyway: values that are not in
-            // the snapshot (explicit SyncValue<T>, or [Sync][BsonIgnore] fields)
-            // would otherwise never reach a client that joined after they changed.
-            // The client registers keys while applying the snapshot, so this batch
-            // arrives after the registry knows them.
-            try { _session.Sync.MarkAllDirty(); }
-            catch (Exception ex) { GameRoot.Log.Warning(ex, "Keyframe flush failed for '{World}'", _session.World.WorldName); }
+        private void SendJoinBurst(long playerId)
+        {
+            if (_disposed) return;
 
-            // Tell the new client who simulates what. Without this it would treat
-            // every delegated element as host-owned until the next change.
-            foreach (var assignment in _session.Authorities.Snapshot())
-                _host?.SendToClient(playerId, CreateAuthorityMessage(assignment));
+            try
+            {
+                // The joining client needs its server-assigned id before any
+                // authority state is useful; the link applies it on receipt.
+                SendWelcome(playerId);
+
+                // Send the snapshot to the joining peer only. Broadcasting it here
+                // replaces every existing client's world whenever anyone joins:
+                // their local references (own avatar, controller target) point at
+                // elements the new snapshot just replaced, so their own body
+                // reappears and stops following the rig.
+                SendSnapshot(playerId);
+                ClientJoined?.Invoke(playerId);
+
+                // The snapshot carries component state, so a late joiner already
+                // has most values. Send one full keyframe anyway: values that are
+                // not in the snapshot (explicit SyncValue<T>, or [Sync][BsonIgnore]
+                // fields) would otherwise never reach a client that joined after
+                // they changed. The client registers keys while applying the
+                // snapshot, so this batch arrives after the registry knows them.
+                _session.Sync.MarkAllDirty();
+
+                // Tell the new client who simulates what. Without this it would
+                // treat every delegated element as host-owned until the next change.
+                foreach (var assignment in _session.Authorities.Snapshot())
+                    _host?.SendToClient(playerId, CreateAuthorityMessage(assignment));
+            }
+            catch (Exception ex)
+            {
+                GameRoot.Log.Error(ex,
+                    "Join burst failed for client {PlayerId} on world '{World}'",
+                    playerId, _session.World.WorldName);
+            }
+        }
+
+        private void SendWelcome(long playerId)
+        {
+            var welcome = new PlayerWelcomeDTO { PlayerId = playerId, WorldId = _session.World.Id };
+            var bytes = AncientCompressor.Compress(welcome);
+            var message = new MessageDTO
+            {
+                MessageType = MessageType.PlayerWelcome,
+                Message = bytes,
+            };
+            _host?.SendToClient(playerId, message);
         }
 
         private void OnClientDisconnected(long playerId)
@@ -186,6 +250,23 @@ namespace V12.Core
             // the leave event, so a disconnect cannot leave an element frozen on
             // the remaining peers.
             ReleaseAuthorityForClient(playerId);
+
+            // Tell the remaining peers which player left. Nothing in the engine
+            // ever sent PlayerLeave before, so a departed player's avatar stayed
+            // frozen on every other client forever and rejoins stacked ghosts.
+            try
+            {
+                var leave = new PlayerLeaveDTO { PlayerId = playerId };
+                _session.Cables.SendData(new MessageDTO
+                {
+                    MessageType = MessageType.PlayerLeave,
+                    Message = AncientCompressor.Compress(leave),
+                });
+            }
+            catch (Exception ex)
+            {
+                GameRoot.Log.Warning(ex, "PlayerLeave broadcast failed for {PlayerId}", playerId);
+            }
 
             ClientLeft?.Invoke(playerId);
         }
@@ -203,20 +284,25 @@ namespace V12.Core
                 _session.World.WorldName, released.Count, playerId);
         }
 
-        private void SendSnapshot()
+        private void SendSnapshot(long playerId)
         {
             if (_disposed) return;
 
             GameRoot.Log.Information(
-                "World '{World}' sending snapshot: {Roots} root element(s)",
-                _session.World.WorldName, _session.World.Root.Count);
+                "World '{World}' sending snapshot to player {PlayerId}: {Roots} root element(s)",
+                _session.World.WorldName, playerId, _session.World.Root.Count);
 
-            _session.Cables.SendData(new MessageDTO
+            bool sent = _host?.SendToClient(playerId, new MessageDTO
             {
                 Sender = new Uri("networkcables://worldhost"),
                 MessageType = MessageType.WorldSync,
                 Message = AncientCompressor.Compress(_session.World),
-            });
+            }) == true;
+
+            if (!sent)
+                GameRoot.Log.Warning(
+                    "World '{World}' could not send the join snapshot to player {PlayerId}",
+                    _session.World.WorldName, playerId);
         }
 
         /// <summary>Client → host message.</summary>
@@ -323,45 +409,65 @@ namespace V12.Core
             };
         }
 
+        /// <summary>Host-side dispatch: commands, client value writes, client
+        /// poses and authority requests. Callers wrap this in a try/catch, so a
+        /// bad payload costs one message instead of the whole simulation step.</summary>
+        private void HandleHostMessage(MessageDTO message)
+        {
+            // The host only accepts commands from clients, never snapshots
+            // or state that could overwrite its authoritative world.
+            if (message.MessageType == MessageType.Command)
+            {
+                long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
+                if (playerId != 0)
+                    CommandReceived?.Invoke(playerId, message);
+                return;
+            }
+
+            // Client-authored value writes. The bridge applies only the keys
+            // this peer is allowed to write; forward exactly those to the
+            // rest of the session. NetworkHost.BroadcastMessage skips the
+            // origin peer via SenderToken, so the writer is not echoed.
+            if (RelayRemoteValueWrites && message.MessageType == MessageType.SyncBatch)
+            {
+                RelayValueBatchFromClient(message);
+                return;
+            }
+
+            // Client-authored element poses: the simulating user's transform.
+            if (message.MessageType == MessageType.WorldElementUpdate)
+            {
+                RelayElementUpdatesFromClient(message);
+                return;
+            }
+
+            // A client asking for (or giving back) a simulating user.
+            if (message.MessageType == MessageType.EntityAuthorityRequest)
+            {
+                long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
+                if (playerId != 0)
+                    HandleAuthorityRequest(playerId, message);
+            }
+        }
+
         private void OnMessageReceived(MessageDTO message)
         {
             if (_disposed || message?.Message == null) return;
 
             if (_isHost)
             {
-                // The host only accepts commands from clients, never snapshots
-                // or state that could overwrite its authoritative world.
-                if (message.MessageType == MessageType.Command)
+                // A malformed packet from any peer must never escape into the
+                // session's replication pump: one throw here aborts the host's
+                // fixed step (the client branch below has always been guarded).
+                try
                 {
-                    long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
-                    if (playerId != 0)
-                        CommandReceived?.Invoke(playerId, message);
-                    return;
+                    HandleHostMessage(message);
                 }
-
-                // Client-authored value writes. The bridge applies only the keys
-                // this peer is allowed to write; forward exactly those to the
-                // rest of the session. NetworkHost.BroadcastMessage skips the
-                // origin peer via SenderToken, so the writer is not echoed.
-                if (RelayRemoteValueWrites && message.MessageType == MessageType.SyncBatch)
+                catch (Exception ex)
                 {
-                    RelayValueBatchFromClient(message);
-                    return;
-                }
-
-                // Client-authored element poses: the simulating user's transform.
-                if (message.MessageType == MessageType.WorldElementUpdate)
-                {
-                    RelayElementUpdatesFromClient(message);
-                    return;
-                }
-
-                // A client asking for (or giving back) a simulating user.
-                if (message.MessageType == MessageType.EntityAuthorityRequest)
-                {
-                    long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
-                    if (playerId != 0)
-                        HandleAuthorityRequest(playerId, message);
+                    GameRoot.Log?.Warning(ex,
+                        "V12 NetworkWorldLink: dropped a malformed host-side '{Type}' message from a peer",
+                        message.MessageType);
                 }
 
                 return;
@@ -390,6 +496,13 @@ namespace V12.Core
                         ApplyEntityAuthority(message);
                         break;
                     case MessageType.PlayerWelcome:
+                        // The link is the only place that knows the server's
+                        // assignment, and every client-simulation gate keys off
+                        // LocalPlayerId (authority claims, value-write permission,
+                        // delegated element ticking). Samples used to set it by
+                        // hand after handling the message; doing it here makes a
+                        // plain engine link usable on its own.
+                        ApplyPlayerWelcome(message);
                         ServerMessage?.Invoke(message);
                         break;
                     default:
@@ -400,6 +513,25 @@ namespace V12.Core
             catch (Exception ex)
             {
                 GameRoot.Log.Error(ex, "World link failed to apply {Type}", message.MessageType);
+            }
+        }
+
+        /// <summary>Adopt the server-assigned player id carried by PlayerWelcome.</summary>
+        private void ApplyPlayerWelcome(MessageDTO message)
+        {
+            try
+            {
+                var welcome = AncientCompressor.Decompress<PlayerWelcomeDTO>(message.Message);
+                if (welcome == null) return;
+
+                _session.LocalPlayerId = welcome.PlayerId;
+                GameRoot.Log.Information(
+                    "World '{World}' joined as player {PlayerId}",
+                    _session.World.WorldName, welcome.PlayerId);
+            }
+            catch (Exception ex)
+            {
+                GameRoot.Log.Warning(ex, "World link could not parse PlayerWelcome");
             }
         }
 
@@ -610,14 +742,27 @@ namespace V12.Core
                 foreach (var create in delta.Creates)
                 {
                     if (create?.Element == null) continue;
-                    if (_session.World.FindElementById(create.Element.Id) != null) continue;
-
-                    var element = AncientCompressor.DecompressElement(create.Element);
-                    if (element == null) continue;
 
                     var parent = create.ParentId != 0
                         ? _session.World.FindElementById(create.ParentId)
                         : null;
+
+                    // A create for an element we already have is a REPARENT, not
+                    // a duplicate: AddChild on the host queues remove+create and
+                    // the create cancels the pending delete, so without this the
+                    // element silently stayed under its old parent with a
+                    // transform meant for the new one.
+                    if (_session.World.FindElementById(create.Element.Id) is { } existing)
+                    {
+                        if (parent != null && !ReferenceEquals(existing.Parent, parent))
+                            parent.AddChild(existing);
+                        else if (parent == null && existing.Parent != null)
+                            _session.World.AddElement(existing);
+                        continue;
+                    }
+
+                    var element = AncientCompressor.DecompressElement(create.Element);
+                    if (element == null) continue;
 
                     if (parent != null)
                         parent.AddChild(element);

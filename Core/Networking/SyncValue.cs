@@ -211,6 +211,14 @@ public class SyncValue<T> : ISyncValue
                 _isDirty = true;
                 became = true;
             }
+
+            // Re-stamp on every (re)publication. A value that has never been
+            // Set sits at version 0, and a joiner's fresh copy also starts at
+            // version 0 - TryApplyRemote rejects "version <= lastVersion", so
+            // the join keyframe's MarkAllDirty pass silently delivered nothing
+            // for never-changed values. Stamping here makes that pass real.
+            _clock = NextClock(_clock);
+            _lastVersion = PackVersion(_clock, _writerId);
         }
 
         if (became) try { OnDirty?.Invoke(this); } catch (Exception) { }

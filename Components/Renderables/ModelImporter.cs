@@ -23,6 +23,17 @@ namespace V12.Components.Renderables
 
         /// <summary>Start the first clip when one exists.</summary>
         public bool AutoPlayFirstClip { get; set; } = true;
+
+        /// <summary>
+        /// Give every imported static part a mesh collider
+        /// (<see cref="ColliderComponent"/> with <see cref="MeshShape.Custom"/>),
+        /// sized from the part's bounds. This only authors the collider; a body
+        /// still comes from a <c>PhysicsBodyComponent</c> on the part. In game
+        /// code, <c>modelRoot.AddMeshColliders(PhysicsBodyType.Static)</c> (V12.Basic)
+        /// adds collider and body together and also works on models that were
+        /// already imported without this option.
+        /// </summary>
+        public bool AddMeshColliders { get; set; }
     }
 
     /// <summary>
@@ -175,6 +186,12 @@ namespace V12.Components.Renderables
             });
             element.AddComponent(new MeshRendererComponent());
 
+            if (options.AddMeshColliders)
+            {
+                var bounds = PartBounds(part.Points);
+                element.AddComponent(ColliderComponent.ForMesh(bounds.X, bounds.Y, bounds.Z));
+            }
+
             if (part.MaterialIndex >= 0 && part.MaterialIndex < document.Materials.Count)
             {
                 var material = document.Materials[part.MaterialIndex];
@@ -187,7 +204,29 @@ namespace V12.Components.Renderables
             parent.AddChild(element);
         }
 
-        /// <summary>Applies a model node matrix. A sheared/mirrored matrix
+        /// <summary>Size of a part's vertex bounds; <see cref="Vector3.One"/> when
+    /// the part carries no vertices, so a collider fallback size still exists.</summary>
+    private static Vector3 PartBounds(double[]? points)
+    {
+        if (points is null || points.Length < 3)
+            return Vector3.One;
+
+        double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+        for (int i = 0; i + 2 < points.Length; i += 3)
+        {
+            minX = Math.Min(minX, points[i]); maxX = Math.Max(maxX, points[i]);
+            minY = Math.Min(minY, points[i + 1]); maxY = Math.Max(maxY, points[i + 1]);
+            minZ = Math.Min(minZ, points[i + 2]); maxZ = Math.Max(maxZ, points[i + 2]);
+        }
+
+        return new Vector3(
+            (float)Math.Max(maxX - minX, 0f),
+            (float)Math.Max(maxY - minY, 0f),
+            (float)Math.Max(maxZ - minZ, 0f));
+    }
+
+    /// <summary>Applies a model node matrix. A sheared/mirrored matrix
         /// cannot decompose to TRS; keep the translation so the part still
         /// lands in the right place.</summary>
         public static void ApplyTransform(IWorldElement element, Matrix4x4 local)

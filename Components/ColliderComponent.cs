@@ -9,6 +9,18 @@ namespace V12.Components
     /// Defines a physics collision shape.
     /// Shape mirrors MeshShape so a box element can also be a box collider etc.
     /// IsTrigger = true → overlap-only (no physics response).
+    ///
+    /// <c>Shape = MeshShape.Custom</c> is the mesh collider: the physics system
+    /// builds the body from the triangles of the element's own mesh
+    /// (<see cref="V12.Components.Renderables.StaticMesh"/> for an imported
+    /// model part, a custom <see cref="MeshComponent"/>, or any other
+    /// <see cref="V12.Core.Interfaces.Renderer.IMeshRenderable"/> on the same
+    /// element), scaled by the element's world scale. Width/Height/Depth are
+    /// then only the fallback size used when the element has no mesh triangles,
+    /// and the size the backend's box inertia approximation is derived from.
+    /// Prefer it for <see cref="V12.Core.Interfaces.Physics.PhysicsBodyType.Static"/>
+    /// level geometry (walls, ramps, props); dynamic mesh bodies work but are
+    /// far more expensive per contact than a primitive.
     /// </summary>
     [ComponentEntry("PHYSICS", "Collider", SingleInstance = true, SortOrder = 1, Icon = "shield-halved")]
     public class ColliderComponent : ComponentBase
@@ -56,14 +68,32 @@ namespace V12.Components
             _shape = shape; _width = width; _height = height; _depth = depth; _isTrigger = isTrigger;
         }
 
+        /// <summary>
+        /// A mesh collider: collision from the triangles of the mesh on the same
+        /// element. <paramref name="fallbackSize"/> is only used for inertia and
+        /// when the element has no mesh; pass the mesh bounds when you have them.
+        /// </summary>
+        public static ColliderComponent ForMesh(float width = 1f, float height = 1f, float depth = 1f, bool isTrigger = false)
+            => new(MeshShape.Custom, width, height, depth, isTrigger);
+
         /// <summary>Generate editable collider fields for the inspector.</summary>
         public override void BuildInspector(IInspector inspector)
         {
             inspector.Section("Collider");
             inspector.Enum("Shape", () => Shape, v => Shape = v);
-            inspector.Float("Width", () => Width, v => Width = v);
-            inspector.Float("Height", () => Height, v => Height = v);
-            inspector.Float("Depth", () => Depth, v => Depth = v);
+            if (Shape == MeshShape.Custom)
+            {
+                inspector.HelpBox("Mesh collider: uses the triangles of this element's mesh " +
+                                  "(StaticMesh model part, custom MeshComponent, or other mesh renderable), " +
+                                  "at the element's world scale. Width/Height/Depth below are not shown " +
+                                  "because they are only the fallback size when no mesh is found.");
+            }
+            else
+            {
+                inspector.Float("Width", () => Width, v => Width = v);
+                inspector.Float("Height", () => Height, v => Height = v);
+                inspector.Float("Depth", () => Depth, v => Depth = v);
+            }
             inspector.Bool("Is Trigger", () => IsTrigger, v => IsTrigger = v);
         }
 

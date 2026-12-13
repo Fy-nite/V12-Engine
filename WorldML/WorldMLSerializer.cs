@@ -208,28 +208,84 @@ namespace V12.WorldML
                 complexChildren.Add((p.Name, tag));
             }
 
-            bool hasComplex = complexChildren.Count > 0;
-            if (!hasComplex)
+            // Third pass: scalar list properties. The parser accepts a text body
+            // as a comma-separated list, which round-trips string/number lists
+            // such as a managed effect's parameter names and values.
+            var listChildren = new List<(string propName, string text)>();
+            foreach (var p in props)
             {
-                sb.Append($"{ind}<Component type=\"{type.Name}\"");
-                foreach (var a in attrs)
-                    sb.Append(' ').Append(a);
-                sb.Append(" />\n");
-            }
-            else
-            {
-                sb.Append($"{ind}<Component type=\"{type.Name}\"");
-                foreach (var a in attrs)
-                    sb.Append(' ').Append(a);
-                sb.Append(">\n");
-                foreach (var (propName, valueTag) in complexChildren)
+                if (!p.CanWrite) continue;
+                if (ExcludedProps.Contains(p.Name)) continue;
+                if (p.GetCustomAttribute<BsonIgnoreAttribute>() != null) continue;
+                if (typeof(ISyncValue).IsAssignableFrom(p.PropertyType)) continue;
+                if (!IsScalarList(p.PropertyType, out var elementType)) continue;
+
+                object? val;
+                try { val = p.GetValue(comp); }
+                catch { continue; }
+                if (val is not System.Collections.IList list || list.Count == 0) continue;
+
+                var parts = new List<string>(list.Count);
+                foreach (var item in list)
                 {
-                    sb.Append($"{ind}\t<{propName}>\n");
-                    sb.Append($"{ind}\t\t{valueTag}\n");
-                    sb.Append($"{ind}\t</{propName}>\n");
+                    string? text = ScalarListText(item);
+                    if (text != null) parts.Add(text);
                 }
-                sb.Append($"{ind}</Component>\n");
+                if (parts.Count == 0) continue;
+                listChildren.Add((p.Name, string.Join(",", parts)));
             }
+
+            bool hasChildren = complexChildren.Count > 0 || listChildren.Count > 0;
+            sb.Append($"{ind}<Component type=\"{type.Name}\"");
+            foreach (var a in attrs)
+                sb.Append(' ').Append(a);
+            if (!hasChildren)
+            {
+                sb.Append(" />\n");
+                return;
+            }
+
+            sb.Append(">\n");
+            foreach (var (propName, valueTag) in complexChildren)
+            {
+                sb.Append($"{ind}\t<{propName}>\n");
+                sb.Append($"{ind}\t\t{valueTag}\n");
+                sb.Append($"{ind}\t</{propName}>\n");
+            }
+            foreach (var (propName, text) in listChildren)
+                sb.Append($"{ind}\t<{propName}>{Escape(text)}</{propName}>\n");
+            sb.Append($"{ind}</Component>\n");
+        }
+
+        private static bool IsScalarList(Type type, out Type elementType)
+        {
+            elementType = typeof(string);
+            if (!type.IsGenericType || type.GetGenericTypeDefinition() != typeof(List<>))
+                return false;
+
+            elementType = type.GetGenericArguments()[0];
+            return elementType.IsEnum
+                || elementType == typeof(string)
+                || elementType == typeof(bool)
+                || elementType == typeof(float)
+                || elementType == typeof(double)
+                || elementType == typeof(int)
+                || elementType == typeof(uint)
+                || elementType == typeof(long)
+                || elementType == typeof(short)
+                || elementType == typeof(byte);
+        }
+
+        private static string? ScalarListText(object? value)
+        {
+            if (value == null) return null;
+            if (value is string s) return s;
+            if (value is bool b) return b ? "True" : "False";
+            if (value is float f) return F(f);
+            if (value is double d) return F(d);
+            if (value is IFormattable formattable)
+                return formattable.ToString(null, CultureInfo.InvariantCulture);
+            return value.ToString();
         }
 
         /// <summary>

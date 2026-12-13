@@ -40,6 +40,17 @@ namespace V12.Core.Interfaces.Physics
         /// <see cref="IMeshRenderable"/> directly.
         /// </summary>
         public IMeshRenderable? Mesh;
+        /// <summary>
+        /// Local scale applied to <see cref="Mesh"/> vertices when the backend
+        /// builds a <see cref="MeshShape.Custom"/> shape, so a mesh collider on
+        /// a scaled element collides at the size it renders at. The element's
+        /// rotation/position still come from <see cref="Position"/> /
+        /// <see cref="Rotation"/>; this is only the scale the local-space
+        /// triangles are baked with. <c>Vector3.Zero</c> (the struct default)
+        /// and any zero component mean 1 on that axis; negative components
+        /// mirror the mesh and flip its winding back to front-facing.
+        /// </summary>
+        public Vector3 MeshScale;
         public float Mass;
         public PhysicsBodyType Type;
         /// <summary>

@@ -34,6 +34,19 @@ namespace V12.Components.UI
         [BsonIgnore]
         public Action? OnClick { get; set; }
 
+        /// <summary>Free drag callback with the pointer position in layout
+        /// units. Panels use it for drag-and-drop (reparent a hierarchy row by
+        /// dragging it onto another). Null on hosts whose backend does not
+        /// report drags; a rect without these behaves as before.</summary>
+        [BsonIgnore]
+        public Action<float, float>? OnDragStart { get; set; }
+
+        [BsonIgnore]
+        public Action<float, float>? OnDragging { get; set; }
+
+        [BsonIgnore]
+        public Action<float, float>? OnDragEnd { get; set; }
+
         public void InvokeClick() => OnClick?.Invoke();
 
         public override IWorldElement BuildUI()

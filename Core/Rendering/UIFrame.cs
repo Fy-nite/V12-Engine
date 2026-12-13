@@ -115,6 +115,11 @@ namespace V12.Core.Rendering
         /// <summary>Anchor within the parent from <c>UIStyleComponent.Anchor</c> (e.g. "center"). Empty = flow layout.</summary>
         public string Anchor = "";
 
+        /// <summary>Button extrusion depth in pixels (0 = flat). Backends that
+        /// support it draw a hard offset shadowblip wall below the button face
+        /// and sink the face by this amount while pressed.</summary>
+        public float ExtrusionDepth;
+
         /// <summary>Vertical translation from <c>UIStyleComponent.TranslateY</c>.</summary>
         public float TranslateY;
 
@@ -226,6 +231,13 @@ namespace V12.Core.Rendering
 
         // ── Interaction sinks (the backend invokes these) ───────────────────
         public Action? OnClick;
+
+        /// <summary>Pointer drag on a rect, in the backend's layout space
+        /// (post-layout units, so screen pixels at UI scale 1). Lets panels
+        /// implement drag-and-drop without a bespoke widget.</summary>
+        public Action<float, float>? OnDragStart;
+        public Action<float, float>? OnDragging;
+        public Action<float, float>? OnDragEnd;
         public Action<float>? OnScroll;
         /// <summary>Text input focus change (true = focused).</summary>
         public Action<bool>? OnInputFocusChanged;
