@@ -9,7 +9,7 @@ but they solve different problems and have different lifetimes.
 | WorldML | `V12.WorldML` (`WorldML/`) | XML text to a live element/component tree | load time |
 | Property binding | `V12.Core.Binding` (`Core/Binding/`) | a component property to a callback or a `Bindable<T>` | runtime, per world |
 | Scene binding | `V12.Basic.Scene` (`Scene/SceneBinder.cs`) | C# handlers to elements by name, path, tag, or predicate | runtime, per world set |
-| Script binding | `V12.Bindings` (`libs/V12.Bindings/`) | engine API to Contract / C# / ObjektRT scripts | script or pak lifetime |
+| Script binding | `V12.Bindings` (`../V12.Bindings/` at the monorepo root) | engine API to Contract / C# / ObjektRT scripts | script or pak lifetime |
 
 The important consequence: WorldML does **not** contain binding declarations.
 There is no `<Bind>` element and no `binding=` attribute. Property and scene
@@ -695,4 +695,4 @@ scripting workflow.
 | Hot reload | `libs/V12/Core/Networking/WorldXmlHotReloader.cs`, `libs/V12/Components/WorldXmlSourceComponent.cs` |
 | Property bindings | `libs/V12/Core/Binding/Bind.cs`, `Bindable.cs`, `BindingContext.cs`, `PropertyBindingSource.cs`, `IBinding.cs` |
 | Scene loading and binding | `Scene/SceneLoader.cs`, `Scene/SceneBinder.cs`, `Scene/SceneQueryExtensions.cs` |
-| Script bindings | `libs/V12.Bindings/` |
+| Script bindings | `../V12.Bindings/` (monorepo root) |
