@@ -70,6 +70,8 @@ namespace V12.WorldML
         private static void SerializeElement(StringBuilder sb, IWorldElement el, int depth)
         {
             // Editor-transient subtrees (gizmo handles) are never saved.
+// LocalOnly subtrees ARE saved: that marker only excludes them from
+// sync and runtime state saves, not from the scene file.
             if (NonPersistentComponent.IsTransient(el)) return;
             var ind = new string('\t', depth);
             sb.Append($"{ind}<Element name=\"{Escape(el.Name ?? "")}\"");

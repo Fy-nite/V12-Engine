@@ -68,7 +68,7 @@ public static class WorldStateSerializer
         while (stack.Count > 0)
         {
             var (element, parentUid, depth) = stack.Pop();
-            if (element is null || NonPersistentComponent.IsTransient(element))
+            if (element is null || LocalOnlyComponent.IsExcludedFromSync(element))
                 continue;
 
             if (depth > options.MaxDepth)
@@ -534,7 +534,7 @@ public static class WorldStateSerializer
         if (target is not null)
         {
             var localOnly = options.PreserveLocalOnly
-                ? target.Root.Where(NonPersistentComponent.IsTransient).ToArray()
+                ? target.Root.Where(LocalOnlyComponent.IsExcludedFromSync).ToArray()
                 : Array.Empty<IWorldElement>();
 
             foreach (var element in localOnly)

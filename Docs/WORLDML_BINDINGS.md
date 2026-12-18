@@ -301,7 +301,7 @@ What is never written:
 - Transform and light aliases that duplicate the canonical fields.
 - Audio, interaction, and script runtime state.
 - Components with `IsPersistent == false`.
-- Element subtrees marked by `NonPersistentComponent` (editor gizmos).
+- Element subtrees marked by `NonPersistentComponent` (editor gizmos). Subtrees marked by `LocalOnlyComponent` are written: that marker only excludes them from sync and runtime saves.
 - Properties marked `[BsonIgnore]`.
 
 Round-trip notes:
@@ -671,7 +671,7 @@ scripting workflow.
 | Transform | Legacy `TransformComponent` nodes are read as pose data and win over `<LocalTransform>`. Neither form creates a component. |
 | Serializer | Complex properties (`Vector3`, `Quaternion`, arrays, interfaces) are not written. Use string companion fields for references. |
 | Serializer names | Component `name` attributes are not written. Named component references can fall back to the wrong component after a round-trip. |
-| Serializer | `IsPersistent = false` components and `NonPersistentComponent` subtrees are omitted. |
+| Serializer | `IsPersistent = false` components and `NonPersistentComponent` subtrees are omitted. `LocalOnlyComponent` subtrees are written but never synced. |
 | Property binding scope | Bindings resolve against `GameRoot.Instance.SelectedWorld` at read time, not the world they were created from. |
 | Property binding index | Bindings look elements up in the selected world's id index. Nested elements parsed before the world is registered may not be indexed there. |
 | Duplicate component types | Bindings resolve by component **type**, not by the component id in the key. They read the first component of that type on the element. |

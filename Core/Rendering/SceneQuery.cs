@@ -82,8 +82,8 @@ namespace V12.Core.Rendering
                 if ((layerMask & itemLayerMask) == 0) continue;
                 if (viewId != 0 && itemViewId != 0 && itemViewId != viewId) continue;
                 if (element == null || renderable is not IMeshRenderable mesh) continue;
-                // Editor-gizmo (transient) subtrees render but are never selectable.
-                if (NonPersistentComponent.IsTransient(element)) continue;
+                // Editor-gizmo (transient) and local-only subtrees render but are never selectable.
+                if (LocalOnlyComponent.IsExcludedFromSync(element)) continue;
                 if (exclude != null && exclude(element)) continue;
 
                 var pts = mesh.MeshPoints;

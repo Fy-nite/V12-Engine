@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -519,6 +520,19 @@ namespace V12.Core
         /// <summary>Adopt the server-assigned player id carried by PlayerWelcome.</summary>
         private void ApplyPlayerWelcome(MessageDTO message)
         {
+            // Games receive this same MessageType through ServerMessage and
+            // historically piggybacked their own welcome payload on it (e.g.
+            // the samples' JSON PlayerWelcome). A payload that is not shaped
+            // like one of ours is theirs, not a malformed engine welcome:
+            // leave it to the ServerMessage subscribers without warning.
+            if (!LooksLikeEngineWelcome(message.Message))
+            {
+                GameRoot.Log?.Debug(
+                    "World link ignoring a non-engine PlayerWelcome payload ({Bytes} bytes); it belongs to a ServerMessage subscriber",
+                    message.Message?.Length ?? 0);
+                return;
+            }
+
             try
             {
                 var welcome = AncientCompressor.Decompress<PlayerWelcomeDTO>(message.Message);
@@ -533,6 +547,24 @@ namespace V12.Core
             {
                 GameRoot.Log.Warning(ex, "World link could not parse PlayerWelcome");
             }
+        }
+
+        /// <summary>
+        /// True when the payload is shaped like an engine welcome: either
+        /// Brotli-wrapped BSON (<c>V12C</c> magic) or a raw BSON document
+        /// (self-describing int32 length covering the whole payload and a
+        /// trailing terminator). JSON game payloads fail both checks.
+        /// </summary>
+        private static bool LooksLikeEngineWelcome(byte[]? data)
+        {
+            if (data is null || data.Length < 5)
+                return false;
+
+            if (data.Length >= 4 && data[0] == 0x56 && data[1] == 0x31 && data[2] == 0x32 && data[3] == 0x43)
+                return true; // "V12C"
+
+            return BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, 4)) == data.Length
+                && data[data.Length - 1] == 0;
         }
 
         private void ApplyWorldSync(MessageDTO message)
@@ -857,7 +889,7 @@ namespace V12.Core
             List<string> path,
             List<PreservedElement> output)
         {
-            if (V12.Components.NonPersistentComponent.IsTransient(element))
+            if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(element))
             {
                 output.Add(new PreservedElement(element, path.ToArray()));
                 return;

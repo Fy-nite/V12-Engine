@@ -134,7 +134,7 @@ public sealed class LocalViewOverrideComponent : ComponentBase
     private static bool IsLocallySimulated(IWorldElement element)
     {
         // Local-only subtrees never replicate, so they are always this peer's.
-        if (NonPersistentComponent.IsTransient(element)) return true;
+        if (LocalOnlyComponent.IsExcludedFromSync(element)) return true;
 
         var root = GameRoot.Instance;
         if (root is null) return true;

@@ -195,7 +195,7 @@ namespace V12.Core.NetworkCable
                 byte[] bytes;
                 using (V12Profiler.BeginZone("NetworkClient.Serialize", V12Profiler.Colors.Runtime))
                     bytes = LiteNetWire.Serialize(message);
-                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length);
+                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
                 using (V12Profiler.BeginZone("NetworkClient.peer.Send", V12Profiler.Colors.Runtime))
                     peer.Send(bytes, channel, method);
             }

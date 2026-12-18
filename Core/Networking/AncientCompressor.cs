@@ -77,7 +77,13 @@ namespace V12.Core.Networking
         {
             if (el == null) return null;
             // Editor-transient subtrees (gizmo handles) are never synced.
-            if (V12.Components.NonPersistentComponent.IsTransient(el)) return null;
+            if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(el)) return null;
+            // Authority delegation and value-write gating key off a stable Uid,
+            // but authored scenes routinely omit uid=. Pin one on first
+            // replication (the setter dirties the element once, so peers adopt
+            // the same id from the DTO) instead of making authors remember.
+            if (el.Uid == Guid.Empty)
+                el.Uid = Guid.NewGuid();
             var esDto = new ElementSyncDTO { Id = el.Id, Uid = el.Uid, Name = el.Name, Description = el.Description };
             esDto.Position = el.LocalTransform.Position;
             esDto.Rotation = el.LocalTransform.Rotation;

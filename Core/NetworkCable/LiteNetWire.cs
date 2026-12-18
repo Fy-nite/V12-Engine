@@ -99,10 +99,20 @@ namespace V12.Core.NetworkCable
         /// </para>
         /// </summary>
         public static (DeliveryMethod Method, byte Channel) DeliveryFor(MessageDTO message, int payloadSize)
+            => DeliveryFor(message, payloadSize, NetConstants.MaxUnreliableDataSize);
+
+        /// <summary>
+        /// As <see cref="DeliveryFor(MessageDTO, int)"/>, against one peer's
+        /// discovered MTU: a peer whose <c>GetMaxSinglePacketSize()</c> is
+        /// smaller than the global constant throws
+        /// <see cref="TooBigPacketException"/> for payloads the constant
+        /// considered safe, so escalation must use the peer's own cap.
+        /// </summary>
+        public static (DeliveryMethod Method, byte Channel) DeliveryFor(MessageDTO message, int payloadSize, int maxSinglePacketSize)
         {
             using var _zone = V12Profiler.BeginZone("LiteNetWire.DeliveryFor(payloadSize)", V12Profiler.Colors.Runtime);
             var (method, channel) = DeliveryFor(message);
-            if (payloadSize > NetConstants.MaxUnreliableDataSize &&
+            if (payloadSize > maxSinglePacketSize &&
                 (method == DeliveryMethod.Unreliable || method == DeliveryMethod.ReliableSequenced))
                 return (DeliveryMethod.ReliableOrdered, ReliableChannel);
             return (method, channel);

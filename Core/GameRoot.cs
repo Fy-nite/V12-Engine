@@ -1408,7 +1408,7 @@ namespace V12.Core
             foreach (var component in subject.Components.ToArray())
             {
                 if (component == null) continue;
-                if (component is NonPersistentComponent) continue;
+                if (component is NonPersistentComponent or LocalOnlyComponent) continue;
                 if (component.GetType().Namespace == "V12.Components.UI") continue;
                 targets.Add(component);
             }

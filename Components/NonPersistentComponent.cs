@@ -6,7 +6,9 @@ namespace V12.Components
     /// picks normally, but it is never saved (WorldML), never network-synced
     /// (DirtyTracker deltas, full-sync snapshots) and never replicated.
     /// The editor gizmo root carries this; the check covers descendants, so
-    /// parts only need the marker on their root.</summary>
+    /// parts only need the marker on their root. For authored content that
+    /// must be saved to WorldML but never synced (a peer's local rig), use
+    /// <see cref="LocalOnlyComponent"/> instead.</summary>
     public class NonPersistentComponent : ComponentBase
     {
         public NonPersistentComponent() { }

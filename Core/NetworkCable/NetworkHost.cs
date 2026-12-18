@@ -309,10 +309,9 @@ namespace V12.Core.NetworkCable
             byte[] bytes;
             using (V12Profiler.BeginZone("NetworkHost.Serialize", V12Profiler.Colors.Runtime))
                 bytes = LiteNetWire.Serialize(message);
-            var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length);
 
             if (DebugMode)
-                Console.WriteLine($"[NetworkHost] 📡 Broadcasting {message.MessageType} to {_peers.Count} client(s) ({bytes.Length} bytes, {method})");
+                Console.WriteLine($"[NetworkHost] 📡 Broadcasting {message.MessageType} to {_peers.Count} client(s) ({bytes.Length} bytes)");
 
             int sentCount = 0;
             int skippedCount = 0;
@@ -338,6 +337,9 @@ namespace V12.Core.NetworkCable
 
                 try
                 {
+                    // Per-peer cap: MTU discovery makes each peer's maximum
+                    // single packet smaller than the global constant at first.
+                    var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
                     peer.Send(bytes, channel, method);
                     sentCount++;
                     if (DebugMode)
@@ -439,7 +441,7 @@ namespace V12.Core.NetworkCable
             try
             {
                 byte[] bytes = LiteNetWire.Serialize(message);
-                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length);
+                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, target.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
                 target.Send(bytes, channel, method);
                 return true;
             }

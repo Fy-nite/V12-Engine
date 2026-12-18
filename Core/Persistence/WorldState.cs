@@ -135,7 +135,7 @@ public sealed class WorldLoadOptions
     /// <summary>Keep the saved world id when it is free; otherwise generate a new one.</summary>
     public bool KeepWorldIdIfFree { get; set; } = true;
 
-    /// <summary>Preserve local-only (<c>NonPersistentComponent</c>) root subtrees when replacing a live world.</summary>
+    /// <summary>Preserve local-only (<c>NonPersistentComponent</c> / <c>LocalOnlyComponent</c>) root subtrees when replacing a live world.</summary>
     public bool PreserveLocalOnly { get; set; } = true;
 
     /// <summary>Focus the restored world. Ignored when restoring into an existing world.</summary>

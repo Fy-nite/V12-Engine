@@ -168,9 +168,10 @@ namespace V12.Core.Networking
         public void TrackElement(IWorldElement element)
         {
             if (element == null) return;
-            // Editor-transient subtrees (gizmo handles) are never subscribed:
+            // Editor-transient subtrees (gizmo handles) and local-only subtrees
+            // are never subscribed:
             // no lifecycle capture, no dirty traffic, no component tracking.
-            if (NonPersistentComponent.IsTransient(element)) return;
+            if (LocalOnlyComponent.IsExcludedFromSync(element)) return;
             lock (_trackLock)
             {
                 if (!_trackedElements.Add(element)) return;
@@ -398,7 +399,7 @@ namespace V12.Core.Networking
 
         private void QueueCreate(IWorldElement element, long parentId, World? world)
         {
-            if (NonPersistentComponent.IsTransient(element)) return;
+            if (LocalOnlyComponent.IsExcludedFromSync(element)) return;
             lock (_deltaLock)
             {
                 // Already pending as a create → keep the first entry.
@@ -420,7 +421,7 @@ namespace V12.Core.Networking
 
         private void QueueDelete(IWorldElement element)
         {
-            if (NonPersistentComponent.IsTransient(element)) return;
+            if (LocalOnlyComponent.IsExcludedFromSync(element)) return;
             lock (_deltaLock)
             {
                 // If the element's create is still pending, it has never been sent remotely —
@@ -444,7 +445,7 @@ namespace V12.Core.Networking
             if (element == null || component == null) return;
             if (!IsAuthority || _suppressCapture) return;
             if (IsPlayerElement(element)) return;
-            if (NonPersistentComponent.IsTransient(element)) return;
+            if (LocalOnlyComponent.IsExcludedFromSync(element)) return;
 
             lock (_deltaLock)
             {

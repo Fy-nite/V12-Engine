@@ -172,7 +172,7 @@ public sealed class ManagedAudioSystem : IGameService, IDisposable
         Dictionary<string, ManagedAudioEffectChainComponent> busChains)
     {
         if (element == null) return;
-        if (V12.Components.NonPersistentComponent.IsTransient(element))
+        if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(element))
             return;
 
         foreach (var component in element.Components)

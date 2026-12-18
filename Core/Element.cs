@@ -257,6 +257,23 @@ namespace V12.Core
         {
             return Interlocked.Increment(ref _nextElementId);
         }
+
+        /// <summary>
+        /// Keeps future locally-assigned ids clear of an externally-assigned one
+        /// (replicated/parsed elements carry ids from another process or file
+        /// that bypass <see cref="NextElementID"/>). Without this, local element
+        /// creation eventually mints the same id for a different element and the
+        /// world index silently shadows the replicated one.
+        /// </summary>
+        internal static void EnsureNextElementIdBeyond(long id)
+        {
+            long current;
+            while ((current = Volatile.Read(ref _nextElementId)) <= id)
+            {
+                if (Interlocked.CompareExchange(ref _nextElementId, id + 1, current) == current)
+                    break;
+            }
+        }
         private static void Traverse(IWorldElement element, ref long maxId)
         {
             if (element == null) return;

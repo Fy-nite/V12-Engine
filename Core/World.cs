@@ -373,6 +373,11 @@ namespace V12.Core
         /// <summary>Index an element and every descendant by id. Call under the write lock.</summary>
         internal void IndexSubtree(IWorldElement element)
         {
+            // Replicated/parsed ids bypass the local counter; keep future
+            // local ids clear of them so index entries cannot collide.
+            if (element is Element concrete)
+                Element.EnsureNextElementIdBeyond(concrete.Id);
+
             _elementsById[element.Id] = element;
             if (element.Children == null) return;
 
