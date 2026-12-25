@@ -163,6 +163,7 @@ namespace V12.Components.Renderables
             inspector.ReadOnly("UVs", MeshUvs is null ? "none (projected)" : "UV0");
             inspector.ReadOnly("Normals", MeshNormals is null ? "derived from winding" : "authored");
             inspector.ReadOnly("Tangents", MeshTangents is null ? "none" : "authored");
+            MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public override string ToString() =>

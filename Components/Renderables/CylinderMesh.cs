@@ -3,6 +3,7 @@ using System;
 using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.Interfaces.Renderer;
+using V12.Core.UI;
 
 namespace V12.Components.Renderables
 {
@@ -66,6 +67,15 @@ namespace V12.Components.Renderables
             uint c1 = c0 + 1 + (uint)_slices;
             for (uint i = 0; i < s; i++) { idx.Add(c1); idx.Add(c1+1 + (i+1)%s); idx.Add(c1+1 + i); }
             return idx.ToArray();
+        }
+
+        public override void BuildInspector(IInspector inspector)
+        {
+            inspector.Section("Cylinder Mesh");
+            inspector.Float("Radius", () => Radius, v => Radius = v);
+            inspector.Float("Height", () => Height, v => Height = v);
+            inspector.Int("Slices", () => Slices, v => Slices = v);
+            MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public override IWorldElement BuildUI() => throw new NotImplementedException();

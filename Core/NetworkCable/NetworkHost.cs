@@ -27,6 +27,7 @@ namespace V12.Core.NetworkCable
         private NetManager? _net;
         private readonly ConcurrentDictionary<NetPeer, bool> _peers = new ConcurrentDictionary<NetPeer, bool>();
         private readonly ConcurrentDictionary<NetPeer, long> _clientPlayerIds = new ConcurrentDictionary<NetPeer, long>();
+        private readonly ConcurrentDictionary<NetPeer, PacedSendQueue> _pacedSends = new ConcurrentDictionary<NetPeer, PacedSendQueue>();
         // Monotonic and never recycled: player ids appear in authority grants,
         // voice packets and client command envelopes that can still be in flight
         // when a peer disconnects. Reusing an id would let a late packet apply to
@@ -35,6 +36,7 @@ namespace V12.Core.NetworkCable
         private CancellationTokenSource? _cts;
         private readonly object _pollLock = new object();
         private bool _pollStarted;
+        private int _pollGeneration;
 
         /// <summary>
         /// Global debug mode flag. Set to true to enable verbose network logging.
@@ -42,6 +44,30 @@ namespace V12.Core.NetworkCable
         public static bool DebugMode { get; set; } = false;
 
         public bool IsRunning { get; private set; }
+
+        /// <summary>
+        /// Rate, in bytes per second, at which reliable app messages are
+        /// released per peer. Reliable traffic is a FIFO queue drained by the
+        /// poll loop, so a multi-megabyte join snapshot cannot leave as one
+        /// burst that overruns the uplink or a router's UDP state (which shows
+        /// up as DisconnectReason.Timeout on both ends). Unreliable state is
+        /// never paced. Override with the V12_NET_SEND_BPS environment
+        /// variable, or set this before StartAsync.
+        /// </summary>
+        public int ReliableSendBytesPerSecond { get; set; } = EnvInt("V12_NET_SEND_BPS", 256 * 1024);
+
+        /// <summary>
+        /// Token bucket depth for <see cref="ReliableSendBytesPerSecond"/>: how
+        /// much reliable data may go out instantly before pacing kicks in.
+        /// Override with V12_NET_SEND_BURST.
+        /// </summary>
+        public int ReliableSendBurstBytes { get; set; } = EnvInt("V12_NET_SEND_BURST", 64 * 1024);
+
+        private static int EnvInt(string name, int fallback)
+        {
+            string? raw = Environment.GetEnvironmentVariable(name);
+            return int.TryParse(raw, out int value) && value > 0 ? value : fallback;
+        }
 
         /// <summary>Local address the UDP socket binds to. <see cref="IPAddress.Any"/> is every IPv4 interface.</summary>
         public IPAddress BindAddress => _bindAddress;
@@ -204,6 +230,12 @@ namespace V12.Core.NetworkCable
                     DisconnectTimeout = 15000,
                     MaxConnectAttempts = 5,
                     ChannelsCount = LiteNetWire.ChannelCount,
+                    // Match Resonite's battle-tested settings: a 4ms logic tick
+                    // instead of 15ms, and accept packets from a peer whose NAT
+                    // remapped its source port mid-flow (the default would drop
+                    // them as unknown and time the peer out).
+                    UpdateTime = 4,
+                    AllowPeerAddressChange = true,
                 };
 
                 bool started;
@@ -258,39 +290,51 @@ namespace V12.Core.NetworkCable
         private void StartPolling()
         {
             using var _zone = V12Profiler.BeginZone("NetworkHost.StartPolling", V12Profiler.Colors.Runtime);
-            lock (_pollLock)
+            // Capture the token for THIS run: reading the mutable _cts field
+            // let a stopped loop survive into the next Start and poll the new
+            // NetManager from two threads (or never poll it at all). The
+            // generation guard closes the remaining hole in the old
+            // _pollStarted check: on a fast Stop/Start cycle the new loop saw
+            // "already started" and never launched, then the old loop exited,
+            // leaving the new NetManager with no poller at all.
+            var cts = _cts;
+            int generation = Interlocked.Increment(ref _pollGeneration);
+            lock (_pollLock) { _pollStarted = true; }
+            _ = Task.Run(() =>
             {
-                if (_pollStarted) return;
-                _pollStarted = true;
-
-                // Capture the token for THIS run: reading the mutable _cts field
-                // let a stopped loop survive into the next Start and poll the new
-                // NetManager from two threads (or never poll it at all).
-                var cts = _cts;
-                _ = Task.Run(() =>
+                try
                 {
                     V12Profiler.SetThreadName("V12 NetHost Poll");
-                    try
+                }
+                catch { }
+                try
+                {
+                    while (generation == Volatile.Read(ref _pollGeneration)
+                        && cts != null && !cts.IsCancellationRequested)
                     {
-                        while (cts != null && !cts.IsCancellationRequested)
+                        try
                         {
                             using var _pollZone = V12Profiler.BeginZone("NetworkHost.PollEvents", V12Profiler.Colors.Runtime);
-                            try { _net?.PollEvents(); }
-                            catch (Exception ex)
-                            {
-                                if (DebugMode) Console.WriteLine($"[NetworkHost] PollEvents error: {ex.GetType().Name}: {ex.Message}");
-                            }
-                            Thread.Sleep(5);
+                            _net?.PollEvents();
+                            DrainPacedSends();
                         }
+                        catch (Exception ex)
+                        {
+                            if (DebugMode) Console.WriteLine($"[NetworkHost] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                        }
+                        Thread.Sleep(5);
                     }
-                    finally
+                }
+                finally
+                {
+                    Console.WriteLine(
+                        $"[NetworkHost] Poll loop exited (generation={generation}, current={Volatile.Read(ref _pollGeneration)}, cancelled={cts?.IsCancellationRequested == true}).");
+                    lock (_pollLock)
                     {
-                        // Only once this loop has genuinely ended may another one
-                        // start, so a Stop/Start cycle is reusable.
-                        lock (_pollLock) { _pollStarted = false; }
+                        if (generation == _pollGeneration) _pollStarted = false;
                     }
-                });
-            }
+                }
+            });
         }
 
         private void BroadcastMessage(MessageDTO message)
@@ -339,15 +383,15 @@ namespace V12.Core.NetworkCable
                 {
                     // Per-peer cap: MTU discovery makes each peer's maximum
                     // single packet smaller than the global constant at first.
-                    var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
-                    peer.Send(bytes, channel, method);
+                    var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer);
+                    SendToPeer(peer, bytes, channel, method);
                     sentCount++;
                     if (DebugMode)
-                        Console.WriteLine($"[NetworkHost]   ✅ Sent to {peer.EndPoint}");
+                        Console.WriteLine($"[NetworkHost]   ✅ Sent to {peer}");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[NetworkHost]   ❌ Error sending to client {peer.EndPoint}: {ex.GetType().Name}: {ex.Message}");
+                    Console.WriteLine($"[NetworkHost]   ❌ Error sending to client {peer}: {ex.GetType().Name}: {ex.Message}");
                 }
             }
 
@@ -441,8 +485,8 @@ namespace V12.Core.NetworkCable
             try
             {
                 byte[] bytes = LiteNetWire.Serialize(message);
-                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, target.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
-                target.Send(bytes, channel, method);
+                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, target);
+                SendToPeer(target, bytes, channel, method);
                 return true;
             }
             catch (Exception ex)
@@ -450,6 +494,41 @@ namespace V12.Core.NetworkCable
                 if (DebugMode)
                     Console.WriteLine($"[NetworkHost] SendToClient({playerId}) failed: {ex.GetType().Name}: {ex.Message}");
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Unreliable state goes straight to LiteNetLib (it is self-correcting
+        /// and must never queue behind old data); everything reliable is paced
+        /// per peer so a join snapshot or keyframe cannot leave as one burst.
+        /// </summary>
+        private void SendToPeer(NetPeer peer, byte[] bytes, byte channel, DeliveryMethod method)
+        {
+            if (method == DeliveryMethod.Unreliable)
+            {
+                peer.Send(bytes, channel, method);
+                return;
+            }
+
+            var queue = _pacedSends.GetOrAdd(peer, _ => new PacedSendQueue(ReliableSendBurstBytes));
+            queue.Enqueue(bytes, channel, method);
+        }
+
+        private void DrainPacedSends()
+        {
+            if (_pacedSends.IsEmpty) return;
+
+            foreach (var pair in _pacedSends)
+            {
+                if (pair.Key.ConnectionState != ConnectionState.Connected) continue;
+                try
+                {
+                    pair.Value.Drain(pair.Key, ReliableSendBytesPerSecond, ReliableSendBurstBytes);
+                }
+                catch (Exception ex)
+                {
+                    if (DebugMode) Console.WriteLine($"[NetworkHost] Paced send error: {ex.GetType().Name}: {ex.Message}");
+                }
             }
         }
 
@@ -462,7 +541,7 @@ namespace V12.Core.NetworkCable
             var playerId = Interlocked.Increment(ref _nextPlayerId);
             _clientPlayerIds[peer] = playerId;
 
-            Console.WriteLine($"[NetworkHost] Client connected from {peer.EndPoint}. Total clients: {_peers.Count}, assigned PlayerId: {playerId}");
+            Console.WriteLine($"[NetworkHost] Client connected from {peer}. Total clients: {_peers.Count}, assigned PlayerId: {playerId}");
             try { OnClientConnected?.Invoke(playerId); } catch { }
         }
 
@@ -472,8 +551,9 @@ namespace V12.Core.NetworkCable
             long playerId = 0;
             _clientPlayerIds.TryRemove(peer, out playerId);
             _peers.TryRemove(peer, out _);
+            _pacedSends.TryRemove(peer, out _);
 
-            Console.WriteLine($"[NetworkHost] Client disconnected from {peer.EndPoint} (PlayerId: {playerId}, reason: {disconnectInfo.Reason}). Total clients: {ClientCount}");
+            Console.WriteLine($"[NetworkHost] Client disconnected from {peer} (PlayerId: {playerId}, reason: {disconnectInfo.Reason}, socketError: {disconnectInfo.SocketErrorCode}, lastPacketAgoMs: {peer.TimeSinceLastPacket}). Total clients: {ClientCount}");
             try { OnClientDisconnected?.Invoke(playerId); } catch { }
         }
 
@@ -565,6 +645,7 @@ namespace V12.Core.NetworkCable
             _net?.Stop();
             _peers.Clear();
             _clientPlayerIds.Clear();
+            _pacedSends.Clear();
             IsRunning = false;
             Console.WriteLine($"[NetworkHost] Stopped.");
         }

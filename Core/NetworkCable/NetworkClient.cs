@@ -27,7 +27,26 @@ namespace V12.Core.NetworkCable
         private CancellationTokenSource? _cts;
         private readonly object _pollLock = new object();
         private bool _pollStarted;
+        private int _pollGeneration;
         private bool _everConnected;
+        private bool _disposed;
+        private volatile bool _reconnecting;
+        private int _reconnectAttempts;
+        private int _reconnectGeneration;
+
+        /// <summary>
+        /// Re-establish the connection after an established link drops (for
+        /// example a DisconnectReason.Timeout on a flaky path). Each reconnect
+        /// is a fresh join: the host assigns a new player id and sends a new
+        /// snapshot. Disable for one-shot clients.
+        /// </summary>
+        public bool AutoReconnect { get; set; } = true;
+
+        /// <summary>Maximum consecutive reconnect attempts before giving up.</summary>
+        public int MaxReconnectAttempts { get; set; } = 6;
+
+        /// <summary>Delay between reconnect attempts.</summary>
+        public TimeSpan ReconnectDelay { get; set; } = TimeSpan.FromSeconds(2);
 
         public bool IsConnected
         {
@@ -116,7 +135,7 @@ namespace V12.Core.NetworkCable
             if (IsConnected) return Task.CompletedTask;
 
             // Tear down any previous attempt cleanly so each retry starts fresh.
-            try { Disconnect(); } catch { }
+            try { StopTransport(); } catch { }
 
             _cts = CancellationTokenSource.CreateLinkedTokenSource(token);
             _everConnected = false;
@@ -126,6 +145,11 @@ namespace V12.Core.NetworkCable
                 DisconnectTimeout = 15000,
                 MaxConnectAttempts = 5,
                 ChannelsCount = LiteNetWire.ChannelCount,
+                // Match Resonite's battle-tested settings: 4ms logic tick and
+                // accept a peer whose NAT remapped its source port mid-flow
+                // (the default drops those packets as unknown and times out).
+                UpdateTime = 4,
+                AllowPeerAddressChange = true,
             };
             net.Start();
             _net = net;
@@ -151,37 +175,50 @@ namespace V12.Core.NetworkCable
         private void StartPolling()
         {
             using var _zone = V12Profiler.BeginZone("NetworkClient.StartPolling", V12Profiler.Colors.Runtime);
-            lock (_pollLock)
+            // Bind this loop to its own run (token + generation). The old
+            // _pollStarted guard had a hole: on a fast Stop/Start cycle the
+            // new loop saw "already started" and never launched, then the
+            // old loop exited on its cancelled token, leaving the new
+            // NetManager with no poller at all (silent transport death:
+            // packets queue inside LiteNetLib, nothing is acked, sent or
+            // dispatched, and no disconnect is ever detected locally).
+            var cts = _cts;
+            int generation = Interlocked.Increment(ref _pollGeneration);
+            lock (_pollLock) { _pollStarted = true; }
+            _ = Task.Run(() =>
             {
-                if (_pollStarted) return;
-                _pollStarted = true;
-
-                // Same as the host: bind this loop to the token of its own run so
-                // a Stop/Start cycle cannot leave two pollers on one NetManager
-                // (or none at all after a reconnect).
-                var cts = _cts;
-                _ = Task.Run(() =>
+                try
                 {
                     V12Profiler.SetThreadName("V12 NetClient Poll");
-                    try
+                }
+                catch { }
+                try
+                {
+                    while (generation == Volatile.Read(ref _pollGeneration)
+                        && cts != null && !cts.IsCancellationRequested)
                     {
-                        while (cts != null && !cts.IsCancellationRequested)
+                        try
                         {
                             using var _pollZone = V12Profiler.BeginZone("NetworkClient.PollEvents", V12Profiler.Colors.Runtime);
-                            try { _net?.PollEvents(); }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"[NetworkClient] PollEvents error: {ex.GetType().Name}: {ex.Message}");
-                            }
-                            Thread.Sleep(5);
+                            _net?.PollEvents();
                         }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[NetworkClient] PollEvents error: {ex.GetType().Name}: {ex.Message}");
+                        }
+                        Thread.Sleep(5);
                     }
-                    finally
+                }
+                finally
+                {
+                    Console.WriteLine(
+                        $"[NetworkClient] Poll loop exited (generation={generation}, current={Volatile.Read(ref _pollGeneration)}, cancelled={cts?.IsCancellationRequested == true}).");
+                    lock (_pollLock)
                     {
-                        lock (_pollLock) { _pollStarted = false; }
+                        if (generation == _pollGeneration) _pollStarted = false;
                     }
-                });
-            }
+                }
+            });
         }
 
         private void SendMessage(MessageDTO message)
@@ -195,7 +232,7 @@ namespace V12.Core.NetworkCable
                 byte[] bytes;
                 using (V12Profiler.BeginZone("NetworkClient.Serialize", V12Profiler.Colors.Runtime))
                     bytes = LiteNetWire.Serialize(message);
-                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer.GetMaxSinglePacketSize(DeliveryMethod.Unreliable));
+                var (method, channel) = LiteNetWire.DeliveryFor(message, bytes.Length, peer);
                 using (V12Profiler.BeginZone("NetworkClient.peer.Send", V12Profiler.Colors.Runtime))
                     peer.Send(bytes, channel, method);
             }
@@ -237,25 +274,54 @@ namespace V12.Core.NetworkCable
             using var _zone = V12Profiler.BeginZone("NetworkClient.OnPeerConnected", V12Profiler.Colors.Runtime);
             _peer = peer;
             _everConnected = true;
-            Console.WriteLine($"[NetworkClient] Connected to {peer.EndPoint}");
+            _reconnecting = false;
+            _reconnectAttempts = 0;
+            Console.WriteLine($"[NetworkClient] Connected to {peer}");
             try { OnConnected?.Invoke(); } catch { }
         }
 
         public void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
         {
             using var _zone = V12Profiler.BeginZone("NetworkClient.OnPeerDisconnected", V12Profiler.Colors.Runtime);
-            Console.WriteLine($"[NetworkClient] Disconnected from {_host}:{_port} (reason: {disconnectInfo.Reason})");
+            Console.WriteLine($"[NetworkClient] Disconnected from {_host}:{_port} (reason: {disconnectInfo.Reason}, socketError: {disconnectInfo.SocketErrorCode}, lastPacketAgoMs: {peer?.TimeSinceLastPacket ?? -1})");
             _peer = null;
             _cables.OnMessageSending -= SendMessage;
 
             if (!_everConnected)
             {
-                try { OnConnectionFailed?.Invoke(new Exception($"Connection failed: {disconnectInfo.Reason}")); } catch { }
+                try { OnConnectionFailed?.Invoke(new Exception($"Connection failed: {disconnectInfo.Reason}")) ; } catch { }
             }
             else
             {
                 try { OnDisconnected?.Invoke(); } catch { }
             }
+
+            // A previously established link dropped (timeout, protocol error, ...):
+            // try to rejoin instead of leaving the client permanently offline.
+            if (_everConnected || _reconnecting)
+                ScheduleReconnect();
+        }
+
+        private void ScheduleReconnect()
+        {
+            if (!AutoReconnect || _disposed) return;
+            if (Interlocked.Increment(ref _reconnectAttempts) > MaxReconnectAttempts)
+            {
+                _reconnecting = false;
+                Console.WriteLine($"[NetworkClient] Giving up reconnecting to {_host}:{_port} after {MaxReconnectAttempts} attempt(s).");
+                return;
+            }
+
+            _reconnecting = true;
+            int attempt = _reconnectAttempts;
+            int generation = Interlocked.Increment(ref _reconnectGeneration);
+            _ = Task.Run(async () =>
+            {
+                try { await Task.Delay(ReconnectDelay).ConfigureAwait(false); } catch { return; }
+                if (_disposed || !_reconnecting || generation != Volatile.Read(ref _reconnectGeneration) || IsConnected) return;
+                Console.WriteLine($"[NetworkClient] Reconnecting to {_host}:{_port} (attempt {attempt}/{MaxReconnectAttempts})...");
+                await ConnectToAsync(_host, _port, CancellationToken.None).ConfigureAwait(false);
+            });
         }
 
         public void OnNetworkError(IPEndPoint endPoint, SocketError socketError)
@@ -316,6 +382,19 @@ namespace V12.Core.NetworkCable
             using var _zone = V12Profiler.BeginZone("NetworkClient.Disconnect", V12Profiler.Colors.Runtime);
             Console.WriteLine($"[NetworkClient] Disconnecting from {_host}:{_port}...");
 
+            // Explicit teardown cancels any pending reconnect attempt.
+            _reconnecting = false;
+            _reconnectAttempts = 0;
+            Interlocked.Increment(ref _reconnectGeneration);
+            StopTransport();
+        }
+
+        /// <summary>
+        /// Tears down the current socket/peer without touching reconnect state,
+        /// so an in-flight reconnect attempt can build a fresh NetManager.
+        /// </summary>
+        private void StopTransport()
+        {
             // Tell the host we are leaving instead of vanishing. Without this the
             // server only notices after its disconnect timeout, so the objects
             // this client was simulating stay frozen for 15 seconds.
@@ -330,6 +409,7 @@ namespace V12.Core.NetworkCable
         public void Dispose()
         {
             using var _zone = V12Profiler.BeginZone("NetworkClient.Dispose", V12Profiler.Colors.Runtime);
+            _disposed = true;
             Disconnect();
             _cts?.Dispose();
             _cts = null;

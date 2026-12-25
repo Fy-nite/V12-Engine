@@ -29,6 +29,7 @@ namespace V12.Core.Networking
         VNodeFileRequest,
         PlayerWelcome,
         EntityAuthority, // Which player simulates which element; host-authoritative
-        EntityAuthorityRequest // Client asks the host to hand it an element
+        EntityAuthorityRequest, // Client asks the host to hand it an element
+        PlayerProfile // Client tells the host its display name / stable id
     }
 }

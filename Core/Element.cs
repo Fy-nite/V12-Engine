@@ -274,6 +274,14 @@ namespace V12.Core
                     break;
             }
         }
+        /// <summary>
+        /// Mint a fresh locally-unique element id. Used when a peer-local
+        /// element must be renumbered out of the way of a replicated id it
+        /// happens to squat on; the counter bump keeps later local mints
+        /// clear of the value handed out here.
+        /// </summary>
+        internal static long AllocateElementId() => NextElementID();
+
         private static void Traverse(IWorldElement element, ref long maxId)
         {
             if (element == null) return;

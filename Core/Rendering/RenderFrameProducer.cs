@@ -71,6 +71,7 @@ public sealed class RenderFrameProducer : IDisposable
     private readonly Dictionary<long, int> _skinIndexById = new();
     private readonly List<long> _removeElementStates = new();
     private readonly List<(long ElementId, bool VertexColors)> _removeMaterialStates = new();
+    private readonly List<long> _allowedViews = new();
     private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
     private readonly Func<string, TextureData?>? _textureLoader;
     private readonly Func<string, int, int, TextureData?>? _svgRasterizer;
@@ -695,12 +696,21 @@ public sealed class RenderFrameProducer : IDisposable
 
         foreach (var renderable in snapshot.Renderables)
         {
+            bool hasViewFilter = RenderViewFilter.TryResolveAllowedViews(
+                renderable,
+                snapshot.Views,
+                _allowedViews);
+
             // Sprites and SVGs are ordinary textured quads on the frame
             // contract. The producer owns their geometry and material so every
             // backend draws them through the normal draw-item path.
             if (renderable.NodeType is SnapshotNodeType.Sprite or SnapshotNodeType.Svg)
             {
-                BuildSprite(renderable, builder);
+                if (!hasViewFilter)
+                    BuildSprite(renderable, renderable.ViewId, builder);
+                else
+                    for (int i = 0; i < _allowedViews.Count; i++)
+                        BuildSprite(renderable, _allowedViews[i], builder);
                 continue;
             }
 
@@ -711,89 +721,11 @@ public sealed class RenderFrameProducer : IDisposable
                 continue;
             }
 
-            _activeElements.Add(renderable.ElementId);
-
-            var mesh = GetMesh(renderable);
-            var snapshotMaterial = ReadMaterial(renderable);
-            bool vertexColors = renderable.MeshColors is { Length: > 0 };
-
-            // Build the material and its per-draw override table once per
-            // element. A moving object changes its transform every frame but its
-            // material almost never does; rebuilding the key strings, texture
-            // binding lists and override arrays for every renderable every frame
-            // was the largest managed allocation source in the frame path.
-            var materialKey = (renderable.ElementId, vertexColors);
-            if (!_materialStates.TryGetValue(materialKey, out var materialState) ||
-                !materialState.Material.Equals(snapshotMaterial))
-            {
-                var handle = GetMaterial(snapshotMaterial, vertexColors, out var shaderReflection);
-
-                // A custom shader owns its uniforms, so the built-in override
-                // table (indexed by BuiltInMaterialParameters) does not apply.
-                // Map the material fields onto the shader's own reflection.
-                var overrides = shaderReflection is null
-                    ? BuildBuiltInOverrides(snapshotMaterial)
-                    : BuildCustomOverrides(shaderReflection, snapshotMaterial);
-
-                materialState = new MaterialState
-                {
-                    Material = snapshotMaterial,
-                    Handle = handle,
-                    Overrides = overrides.Count > 0 ? overrides.ToArray() : Array.Empty<DrawOverride>(),
-                };
-                _materialStates[materialKey] = materialState;
-            }
-
-            // The producer caches the handle, so it must also tell the resource
-            // cache the material is still on screen. Otherwise the eviction pass
-            // destroys it and the next frame submits a stale handle.
-            _resources.TouchMaterial(materialState.Handle);
-
-            int overridesIndex = -1;
-            if (materialState.Overrides.Length > 0)
-            {
-                overridesIndex = builder.DrawOverrides.Count;
-                builder.DrawOverrides.Add(new DrawOverrides(materialState.Overrides));
-            }
-
-            int skinIndex = -1;
-            if (renderable.SkinId != 0 && !Supports(RendererFeature.Skeletons))
-            {
-                WarnOnce(
-                    "skins",
-                    "Renderer does not advertise {Feature}; drawing skinned mesh in bind pose",
-                    "Skeletons");
-            }
-            else if (renderable.SkinId != 0 &&
-                renderable.SkinBoneLocals is { Length: > 0 } boneLocals &&
-                renderable.SkinBoneParents is { } boneParents &&
-                renderable.SkinInverseBinds is { } inverseBinds)
-            {
-                skinIndex = EnsureSkin(
-                    builder,
-                    _skinIndexById,
-                    renderable.SkinId,
-                    renderable.SkinWorld,
-                    boneLocals,
-                    boneParents,
-                    inverseBinds);
-            }
-
-            builder.Items.Add(new DrawItem
-            {
-                ElementId = renderable.ElementId,
-                WorldId = renderable.WorldId,
-                ViewId = renderable.ViewId,
-                Mesh = mesh,
-                Material = materialState.Handle,
-                World = renderable.Transform,
-                Clip = ClipRect.None,
-                SortKey = 0,
-                LayerMask = renderable.LayerMask == 0 ? RenderLayers.Default : renderable.LayerMask,
-                Active = true,
-                OverridesIndex = overridesIndex,
-                SkinIndex = skinIndex,
-            });
+            if (!hasViewFilter)
+                BuildMeshItem(renderable, renderable.ViewId, builder);
+            else
+                for (int i = 0; i < _allowedViews.Count; i++)
+                    BuildMeshItem(renderable, _allowedViews[i], builder);
         }
 
         _removeElementStates.Clear();
@@ -825,11 +757,109 @@ public sealed class RenderFrameProducer : IDisposable
     }
 
     /// <summary>
+    /// Emits one mesh draw item for a renderable in a single view. A renderable
+    /// with view exclusions calls this once per remaining view; the view id
+    /// routes each item to its view through the existing contract.
+    /// </summary>
+    private void BuildMeshItem(
+        in RenderableSnapshot renderable,
+        long viewId,
+        RenderFrameBuilder builder)
+    {
+        _activeElements.Add(renderable.ElementId);
+
+        var mesh = GetMesh(renderable);
+        var snapshotMaterial = ReadMaterial(renderable);
+        bool vertexColors = renderable.MeshColors is { Length: > 0 };
+
+        // Build the material and its per-draw override table once per
+        // element. A moving object changes its transform every frame but its
+        // material almost never does; rebuilding the key strings, texture
+        // binding lists and override arrays for every renderable every frame
+        // was the largest managed allocation source in the frame path.
+        var materialKey = (renderable.ElementId, vertexColors);
+        if (!_materialStates.TryGetValue(materialKey, out var materialState) ||
+            !materialState.Material.Equals(snapshotMaterial))
+        {
+            var handle = GetMaterial(snapshotMaterial, vertexColors, out var shaderReflection);
+
+            // A custom shader owns its uniforms, so the built-in override
+            // table (indexed by BuiltInMaterialParameters) does not apply.
+            // Map the material fields onto the shader's own reflection.
+            var overrides = shaderReflection is null
+                ? BuildBuiltInOverrides(snapshotMaterial)
+                : BuildCustomOverrides(shaderReflection, snapshotMaterial);
+
+            materialState = new MaterialState
+            {
+                Material = snapshotMaterial,
+                Handle = handle,
+                Overrides = overrides.Count > 0 ? overrides.ToArray() : Array.Empty<DrawOverride>(),
+            };
+            _materialStates[materialKey] = materialState;
+        }
+
+        // The producer caches the handle, so it must also tell the resource
+        // cache the material is still on screen. Otherwise the eviction pass
+        // destroys it and the next frame submits a stale handle.
+        _resources.TouchMaterial(materialState.Handle);
+
+        int overridesIndex = -1;
+        if (materialState.Overrides.Length > 0)
+        {
+            overridesIndex = builder.DrawOverrides.Count;
+            builder.DrawOverrides.Add(new DrawOverrides(materialState.Overrides));
+        }
+
+        int skinIndex = -1;
+        if (renderable.SkinId != 0 && !Supports(RendererFeature.Skeletons))
+        {
+            WarnOnce(
+                "skins",
+                "Renderer does not advertise {Feature}; drawing skinned mesh in bind pose",
+                "Skeletons");
+        }
+        else if (renderable.SkinId != 0 &&
+            renderable.SkinBoneLocals is { Length: > 0 } boneLocals &&
+            renderable.SkinBoneParents is { } boneParents &&
+            renderable.SkinInverseBinds is { } inverseBinds)
+        {
+            skinIndex = EnsureSkin(
+                builder,
+                _skinIndexById,
+                renderable.SkinId,
+                renderable.SkinWorld,
+                boneLocals,
+                boneParents,
+                inverseBinds);
+        }
+
+        builder.Items.Add(new DrawItem
+        {
+            ElementId = renderable.ElementId,
+            WorldId = renderable.WorldId,
+            ViewId = viewId,
+            Mesh = mesh,
+            Material = materialState.Handle,
+            World = renderable.Transform,
+            Clip = ClipRect.None,
+            SortKey = 0,
+            LayerMask = renderable.LayerMask == 0 ? RenderLayers.Default : renderable.LayerMask,
+            Active = true,
+            OverridesIndex = overridesIndex,
+            SkinIndex = skinIndex,
+        });
+    }
+
+    /// <summary>
     /// Emits a Sprite or SVG element as a textured, unlit quad. The frame
     /// carries only ordinary geometry and a material, so renderers do not need
     /// sprite-specific APIs.
     /// </summary>
-    private void BuildSprite(in RenderableSnapshot renderable, RenderFrameBuilder builder)
+    private void BuildSprite(
+        in RenderableSnapshot renderable,
+        long viewId,
+        RenderFrameBuilder builder)
     {
         float width = MathF.Max(0.0001f, renderable.SizeX);
         float height = MathF.Max(0.0001f, renderable.SizeY);
@@ -883,7 +913,7 @@ public sealed class RenderFrameProducer : IDisposable
         {
             ElementId = renderable.ElementId,
             WorldId = renderable.WorldId,
-            ViewId = renderable.ViewId,
+            ViewId = viewId,
             Mesh = mesh,
             Material = material,
             World = renderable.Transform,
@@ -1186,6 +1216,20 @@ public sealed class RenderFrameProducer : IDisposable
             Parameters: ReadOnlyMemory<MaterialValue>.Empty,
             Textures: bindings.ToArray(),
             VertexColors: vertexColors);
+
+        // Structured shader framing is pipeline truth for every backend; the
+        // generic snapshot guesses above only apply when the shader carries none.
+        if (program.Framing is { } framing)
+        {
+            desc = desc with
+            {
+                Blend = framing.Blend,
+                Cull = framing.Cull,
+                DepthTest = framing.DepthTest,
+                DepthWrite = framing.DepthWrite,
+                Lit = framing.Lit,
+            };
+        }
 
         string key = string.Create(
             CultureInfo.InvariantCulture,

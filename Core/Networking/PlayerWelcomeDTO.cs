@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 namespace V12.Core.Networking
 {
     /// <summary>
@@ -10,5 +12,14 @@ namespace V12.Core.Networking
     {
         public long PlayerId { get; set; }
         public System.Guid WorldId { get; set; }
+
+        /// <summary>Roster name for this player; empty from an older host.</summary>
+        public string DisplayName { get; set; } = "";
+
+        /// <summary>
+        /// Everyone known at join time, including this player. Null from an
+        /// older host, in which case the roster fills in from PlayerJoin only.
+        /// </summary>
+        public List<PlayerInfoDTO>? Players { get; set; }
     }
 }

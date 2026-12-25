@@ -3,6 +3,7 @@ using System;
 using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.Interfaces.Renderer;
+using V12.Core.UI;
 
 namespace V12.Components.Renderables
 {
@@ -51,6 +52,15 @@ namespace V12.Components.Renderables
             uint basec = 1 + s;
             for (uint i = 0; i < s; i++) { idx.Add(basec); idx.Add(basec+1 + i); idx.Add(basec+1 + (i+1)%s); }
             return idx.ToArray();
+        }
+
+        public override void BuildInspector(IInspector inspector)
+        {
+            inspector.Section("Cone Mesh");
+            inspector.Float("Radius", () => Radius, v => Radius = v);
+            inspector.Float("Height", () => Height, v => Height = v);
+            inspector.Int("Slices", () => Slices, v => Slices = v);
+            MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public override IWorldElement BuildUI() => throw new NotImplementedException();

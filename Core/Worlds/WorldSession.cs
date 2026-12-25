@@ -218,6 +218,14 @@ namespace V12.Core
         /// </summary>
         public EntityAuthorityStore Authorities => _authorities ??= new EntityAuthorityStore();
 
+        private PlayerRegistry? _players;
+
+        /// <summary>
+        /// The players known to this session on this peer. Identity and presence
+        /// only; ownership stays in <see cref="Authorities"/>.
+        /// </summary>
+        public PlayerRegistry Players => _players ??= new PlayerRegistry(this);
+
         /// <summary>
         /// The player id the host assigned to this peer, or 0 when unknown (a
         /// local or hosted session, or a client that has not been welcomed yet).
@@ -235,6 +243,49 @@ namespace V12.Core
         public bool IsSimulatedLocally(IWorldElement element)
             => Authorities.IsSimulatedLocally(
                 World, element, LocalPlayerId, Authority != WorldAuthority.Remote);
+
+        /// <summary>
+        /// Whether this peer simulates <paramref name="element"/> or the nearest
+        /// ancestor that carries an explicit authority assignment. Authority is
+        /// assigned to a root (a body, an avatar), not to every child, so a
+        /// nested element resolves up the tree. The host simulates everything it
+        /// has not delegated.
+        /// </summary>
+        public bool IsSimulatedLocallyInTree(IWorldElement element)
+        {
+            bool hostSimulatesUnowned = Authority != WorldAuthority.Remote;
+            long localPlayerId = LocalPlayerId;
+
+            for (var current = element; current is not null; current = current.Parent)
+            {
+                long simulating = Authorities.GetSimulatingPlayer(World, current);
+                if (simulating != 0)
+                    return simulating == localPlayerId;
+
+                if (hostSimulatesUnowned)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// The player simulating <paramref name="element"/>: the host for
+        /// host-owned elements (authority 0), otherwise the delegated player.
+        /// Null when the roster does not know that player yet.
+        /// </summary>
+        public Player? GetSimulatingPlayer(IWorldElement element)
+        {
+            var id = Authorities.GetSimulatingPlayerId(World, element);
+            return id.IsNone ? Players.Host : Players.Find(id);
+        }
+
+        /// <summary>
+        /// Whether <paramref name="player"/> is the simulating user for
+        /// <paramref name="element"/>. Host-owned elements count as the host's.
+        /// </summary>
+        public bool IsSimulatedBy(IWorldElement element, PlayerId player)
+            => GetSimulatingPlayer(element)?.Id == player;
 
         /// <summary>Host-side count of other players in this world.</summary>
         public int PlayersConnected
@@ -297,10 +348,28 @@ namespace V12.Core
                 // A client may only report the pose of elements it simulates;
                 // the host relays those to everyone else.
                 CanSendElement = IsSimulatedLocally,
+                // Capturing dirty state at the full fixed-step rate floods the
+                // wire with tiny unreliable packets (one per element per step).
+                // Coalesce to a configurable rate; V12_NET_DIRTY_HZ tunes it for
+                // tests without a rebuild.
+                ThrottleInterval = 1f / DirtyHzFromEnvironment(),
             };
             Dirty.TrackWorld(world);
 
             Applied = Derive();
+        }
+
+        /// <summary>
+        /// Dirty-state send rate, in Hz: V12_NET_DIRTY_HZ when set to a positive
+        /// number, otherwise 30. Capped so a typo cannot turn into a busy loop.
+        /// </summary>
+        private static float DirtyHzFromEnvironment()
+        {
+            string? raw = Environment.GetEnvironmentVariable("V12_NET_DIRTY_HZ");
+            if (float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float hz) && hz > 0f)
+                return Math.Min(hz, 240f);
+            return 30f;
         }
 
         /// <summary>

@@ -3,6 +3,7 @@ using System;
 using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.Interfaces.Renderer;
+using V12.Core.UI;
 
 namespace V12.Components.Renderables
 {
@@ -92,6 +93,17 @@ namespace V12.Components.Renderables
                 }
             }
             return idx.ToArray();
+        }
+
+        public override void BuildInspector(IInspector inspector)
+        {
+            inspector.Section("Torus Segment Mesh");
+            inspector.Float("Ring Radius", () => RingRadius, v => RingRadius = v);
+            inspector.Float("Tube Radius", () => TubeRadius, v => TubeRadius = v);
+            inspector.Float("Arc Radians", () => ArcRadians, v => ArcRadians = v);
+            inspector.Int("Radial Segments", () => RadialSegments, v => RadialSegments = v);
+            inspector.Int("Tubular Segments", () => TubularSegments, v => TubularSegments = v);
+            MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public override IWorldElement BuildUI() => throw new NotImplementedException();

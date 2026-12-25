@@ -60,6 +60,13 @@ namespace V12.Core
             return _assignments.TryGetValue(key, out var assignment) ? assignment.SimulatingPlayerId : 0L;
         }
 
+        /// <summary>
+        /// Typed form of <see cref="GetSimulatingPlayer"/>: 0 (the host) reads
+        /// as <see cref="PlayerId.None"/>.
+        /// </summary>
+        public PlayerId GetSimulatingPlayerId(World world, IWorldElement element)
+            => new(GetSimulatingPlayer(world, element));
+
         public EntityAssignment? GetAssignment(World world, IWorldElement element)
         {
             if (!TryKey(world, element, out var key)) return null;

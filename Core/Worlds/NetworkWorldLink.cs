@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using V12.Core.Core.Interfaces;
@@ -24,10 +25,31 @@ namespace V12.Core
         private NetworkHost? _host;
         private NetworkClient? _client;
         private bool _disposed;
+        private bool _disconnected;
+
+        // Chunked join snapshot: "V12S" magic, chunk count, chunk index, then
+        // compressed world bytes. Chunking is what lets the transport pace the
+        // snapshot instead of blasting the whole world as one reliable burst;
+        // a payload without the magic is a legacy full snapshot and applies as-is.
+        private static readonly byte[] SnapshotChunkMagic = { (byte)'V', (byte)'1', (byte)'2', (byte)'S' };
+        private const int SnapshotChunkHeaderSize = 12;
+        private const int SnapshotChunkPayloadSize = 32 * 1024;
+        private MemoryStream? _incomingSnapshot;
+        private int _incomingSnapshotChunks;
+        private int _incomingSnapshotReceived;
 
         public WorldSession Session => _session;
         public bool IsHost => _isHost;
         public long HostPlayerId => _host?.HostPlayerId ?? 0;
+
+        /// <summary>
+        /// Name this peer announces. The host uses it for its own roster entry
+        /// at start; a client sends it to the host after the welcome, which
+        /// merges it and rebroadcasts the roster. Set before connecting. Empty
+        /// falls back to the OS user name on the host and to no announcement on
+        /// a client.
+        /// </summary>
+        public string? LocalPlayerName { get; set; }
 
         /// <summary>Address this link listens on when hosting; null for a client.</summary>
         public IPAddress? BindAddress => _host?.BindAddress;
@@ -50,6 +72,14 @@ namespace V12.Core
         /// </summary>
         public bool RelayRemoteValueWrites { get; set; } = true;
 
+        /// <summary>
+        /// When true (the default), the join snapshot is sent as bounded
+        /// <see cref="SnapshotChunkPayloadSize"/> chunks so the transport can pace
+        /// it. The receiving side reassembles transparently and also accepts a
+        /// legacy unchunked snapshot. Turn it off only to talk to an older peer.
+        /// </summary>
+        public bool ChunkWorldSnapshots { get; set; } = true;
+
         /// <summary>Raised on the network poll thread; queue work onto the game thread.</summary>
         public event Action<long>? ClientJoined;
 
@@ -61,6 +91,14 @@ namespace V12.Core
 
         /// <summary>Client-side message outside the built-in world protocol, raised on the game thread.</summary>
         public event Action<MessageDTO>? ServerMessage;
+
+        /// <summary>
+        /// Raised on the network poll thread when a client link drops or fails
+        /// to connect. Queue onto the game thread before touching the world.
+        /// Fires at most once per link; a deliberate <see cref="Dispose"/> does
+        /// not raise it.
+        /// </summary>
+        public event Action? Disconnected;
 
         /// <summary>
         /// Raised on the network poll thread for every voice frame this peer should
@@ -145,6 +183,13 @@ namespace V12.Core
             ushort hostWriter = (ushort)(_host.HostPlayerId & 0xFFFF);
             _session.Sync.WriterId = hostWriter == 0 ? (ushort)1 : hostWriter;
 
+            // The host is a player like any other: give it a roster entry so
+            // clients learn it from the welcome and local code can resolve it.
+            _session.Players.GetOrAdd(
+                new PlayerId(_host.HostPlayerId),
+                AnnouncedName(),
+                isHost: true);
+
             _host.OnClientConnected += OnClientConnected;
             _host.OnClientDisconnected += OnClientDisconnected;
             _host.VoiceReceived += OnHostVoiceReceived;
@@ -161,11 +206,32 @@ namespace V12.Core
             _client.OnConnected += () =>
                 GameRoot.Log.Information("World link connected to {Host}:{Port}", host, port);
             _client.OnDisconnected += () =>
+            {
                 GameRoot.Log.Warning("World link disconnected from {Host}:{Port}", host, port);
+                RaiseDisconnected();
+            };
             _client.OnConnectionFailed += ex =>
+            {
                 GameRoot.Log.Warning(ex, "World link failed to connect to {Host}:{Port}", host, port);
+                RaiseDisconnected();
+            };
             _client.VoiceReceived += OnClientVoiceReceived;
             _ = _client.ConnectAsync();
+        }
+
+        /// <summary>Raise <see cref="Disconnected"/> at most once, and never after a deliberate dispose.</summary>
+        private void RaiseDisconnected()
+        {
+            if (_disconnected || _disposed) return;
+            _disconnected = true;
+            Disconnected?.Invoke();
+        }
+
+        /// <summary>Name the host roster starts with: the announced one, else the OS user name.</summary>
+        private string AnnouncedName()
+        {
+            if (!string.IsNullOrWhiteSpace(LocalPlayerName)) return LocalPlayerName!.Trim();
+            return string.IsNullOrWhiteSpace(Environment.UserName) ? "Host" : Environment.UserName;
         }
 
         private void OnHostVoiceReceived(ReadOnlyMemory<byte> frame)
@@ -193,8 +259,16 @@ namespace V12.Core
         {
             if (_disposed) return;
 
+            // The peer may have left before this deferred burst ran; its
+            // disconnect already fired. Re-adding it would leave a ghost.
+            if (_host == null || !_host.ConnectedPlayerIds.Contains(playerId)) return;
+
             try
             {
+                // Roster first: the welcome below carries the full list,
+                // including this player.
+                var player = _session.Players.GetOrAdd(new PlayerId(playerId));
+
                 // The joining client needs its server-assigned id before any
                 // authority state is useful; the link applies it on receipt.
                 SendWelcome(playerId);
@@ -206,6 +280,10 @@ namespace V12.Core
                 // reappears and stops following the rig.
                 SendSnapshot(playerId);
                 ClientJoined?.Invoke(playerId);
+
+                // Existing peers learn the newcomer. The joiner already has the
+                // full roster from its welcome; GetOrAdd makes this idempotent.
+                BroadcastPlayerJoin(player);
 
                 // The snapshot carries component state, so a late joiner already
                 // has most values. Send one full keyframe anyway: values that are
@@ -230,7 +308,22 @@ namespace V12.Core
 
         private void SendWelcome(long playerId)
         {
-            var welcome = new PlayerWelcomeDTO { PlayerId = playerId, WorldId = _session.World.Id };
+            var me = _session.Players.Find(new PlayerId(playerId));
+            var welcome = new PlayerWelcomeDTO
+            {
+                PlayerId = playerId,
+                WorldId = _session.World.Id,
+                DisplayName = me?.DisplayName ?? "",
+                // The full roster, so a late joiner starts knowing everyone
+                // instead of waiting for the next join.
+                Players = _session.Players.All.Select(p => new PlayerInfoDTO
+                {
+                    PlayerId = p.Id.Value,
+                    DisplayName = p.DisplayName,
+                    IsHost = p.IsHost,
+                    StableId = p.StableId,
+                }).ToList(),
+            };
             var bytes = AncientCompressor.Compress(welcome);
             var message = new MessageDTO
             {
@@ -269,6 +362,11 @@ namespace V12.Core
                 GameRoot.Log.Warning(ex, "PlayerLeave broadcast failed for {PlayerId}", playerId);
             }
 
+            // Drop the roster entry on this (poll) thread; the registry is
+            // thread-safe and documents that its events fire here. The game's
+            // own ClientLeft handling still runs later on the game thread.
+            _session.Players.Remove(new PlayerId(playerId));
+
             ClientLeft?.Invoke(playerId);
         }
 
@@ -293,18 +391,44 @@ namespace V12.Core
                 "World '{World}' sending snapshot to player {PlayerId}: {Roots} root element(s)",
                 _session.World.WorldName, playerId, _session.World.Root.Count);
 
-            bool sent = _host?.SendToClient(playerId, new MessageDTO
+            byte[] payload = AncientCompressor.Compress(_session.World);
+            bool sent = true;
+
+            if (!ChunkWorldSnapshots || payload.Length <= SnapshotChunkPayloadSize)
             {
-                Sender = new Uri("networkcables://worldhost"),
-                MessageType = MessageType.WorldSync,
-                Message = AncientCompressor.Compress(_session.World),
-            }) == true;
+                sent = SendWorldSync(playerId, payload);
+            }
+            else
+            {
+                int chunks = (payload.Length + SnapshotChunkPayloadSize - 1) / SnapshotChunkPayloadSize;
+                for (int i = 0; i < chunks && sent; i++)
+                {
+                    int offset = i * SnapshotChunkPayloadSize;
+                    int length = Math.Min(SnapshotChunkPayloadSize, payload.Length - offset);
+
+                    var chunk = new byte[SnapshotChunkHeaderSize + length];
+                    SnapshotChunkMagic.CopyTo(chunk, 0);
+                    BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(4), chunks);
+                    BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(8), i);
+                    payload.AsSpan(offset, length).CopyTo(chunk.AsSpan(SnapshotChunkHeaderSize));
+
+                    sent = SendWorldSync(playerId, chunk);
+                }
+            }
 
             if (!sent)
                 GameRoot.Log.Warning(
                     "World '{World}' could not send the join snapshot to player {PlayerId}",
                     _session.World.WorldName, playerId);
         }
+
+        private bool SendWorldSync(long playerId, byte[] payload)
+            => _host?.SendToClient(playerId, new MessageDTO
+            {
+                Sender = new Uri("networkcables://worldhost"),
+                MessageType = MessageType.WorldSync,
+                Message = payload,
+            }) == true;
 
         /// <summary>Client → host message.</summary>
         public bool SendToServer(MessageDTO message)
@@ -355,6 +479,24 @@ namespace V12.Core
             long epoch = _session.Authorities.Assign(_session.World, element, playerId);
             BroadcastAuthority(new EntityAssignment(
                 _session.World.Id, element.Uid, playerId, epoch));
+            return true;
+        }
+
+        /// <summary>
+        /// Host: record which avatar element a player drives and rebroadcast the
+        /// roster entry, so that peer can bind its body. Returns false when not
+        /// hosting or the player is unknown; an unchanged value is a success.
+        /// </summary>
+        public bool PublishPlayerAvatar(PlayerId playerId, Guid avatarUid)
+        {
+            if (!_isHost || _disposed) return false;
+
+            var player = _session.Players.Find(playerId);
+            if (player == null) return false;
+
+            if (_session.Players.SetAvatarUid(playerId, avatarUid))
+                BroadcastPlayerJoin(player);
+
             return true;
         }
 
@@ -448,6 +590,14 @@ namespace V12.Core
                 long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
                 if (playerId != 0)
                     HandleAuthorityRequest(playerId, message);
+                return;
+            }
+
+            // A client telling us who it is.
+            if (message.MessageType == MessageType.PlayerProfile)
+            {
+                HandlePlayerProfile(message);
+                return;
             }
         }
 
@@ -476,6 +626,18 @@ namespace V12.Core
 
             try
             {
+                if (message.MessageType == MessageType.WorldSync && TryConsumeSnapshotChunk(message))
+                    return;
+
+                // Keep the roster current without consuming the message: the
+                // PlayerJoin/PlayerLeave cases still fall through to
+                // ServerMessage for game handlers (the legacy player path
+                // listens for PlayerLeave there).
+                if (message.MessageType == MessageType.PlayerJoin)
+                    ApplyPlayerJoin(message);
+                else if (message.MessageType == MessageType.PlayerLeave)
+                    ApplyPlayerLeave(message);
+
                 switch (message.MessageType)
                 {
                     case MessageType.WorldSync:
@@ -539,6 +701,39 @@ namespace V12.Core
                 if (welcome == null) return;
 
                 _session.LocalPlayerId = welcome.PlayerId;
+
+                // Mirror the host's roster: self first (the welcome is also how
+                // this peer learns its own name), then everyone sent with it.
+                if (welcome.PlayerId != 0)
+                    _session.Players.GetOrAdd(new PlayerId(welcome.PlayerId), welcome.DisplayName);
+
+                if (welcome.Players != null)
+                {
+                    foreach (var info in welcome.Players)
+                    {
+                        if (info == null || info.PlayerId == 0) continue;
+                        MergePlayerInfo(info);
+                    }
+                }
+
+                // Announce ourselves: the host may only have a placeholder name
+                // for this peer. It merges the profile and rebroadcasts.
+                if (welcome.PlayerId != 0 && !string.IsNullOrWhiteSpace(LocalPlayerName))
+                {
+                    var self = _session.Players.GetOrAdd(
+                        new PlayerId(welcome.PlayerId), LocalPlayerName);
+                    SendToServer(new MessageDTO
+                    {
+                        Sender = new Uri("networkcables://client"),
+                        MessageType = MessageType.PlayerProfile,
+                        Message = AncientCompressor.Compress(new PlayerProfileDTO
+                        {
+                            DisplayName = self.DisplayName,
+                            StableId = self.StableId,
+                        }),
+                    });
+                }
+
                 GameRoot.Log.Information(
                     "World '{World}' joined as player {PlayerId}",
                     _session.World.WorldName, welcome.PlayerId);
@@ -547,6 +742,71 @@ namespace V12.Core
             {
                 GameRoot.Log.Warning(ex, "World link could not parse PlayerWelcome");
             }
+        }
+
+        /// <summary>
+        /// Host: a client told us who it is. The sender id comes from the peer
+        /// mapping, never from the payload, so a client cannot rename another.
+        /// </summary>
+        private void HandlePlayerProfile(MessageDTO message)
+        {
+            long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
+            if (playerId == 0) return;
+
+            var profile = AncientCompressor.Decompress<PlayerProfileDTO>(message.Message);
+            if (profile == null) return;
+
+            var player = _session.Players.GetOrAdd(new PlayerId(playerId), profile.DisplayName);
+            if (!string.IsNullOrWhiteSpace(profile.StableId))
+                player.StableId = profile.StableId;
+
+            // Same message as a join: clients merge by id, so it doubles as an
+            // update (the sender already holds the value and ignores it).
+            BroadcastPlayerJoin(player);
+        }
+
+        /// <summary>Host: tell every peer about a newcomer.</summary>
+        private void BroadcastPlayerJoin(Player player)
+        {
+            _session.Cables.SendData(new MessageDTO
+            {
+                Sender = new Uri("networkcables://worldhost"),
+                MessageType = MessageType.PlayerJoin,
+                Message = AncientCompressor.Compress(new PlayerInfoDTO
+                {
+                    PlayerId = player.Id.Value,
+                    DisplayName = player.DisplayName,
+                    IsHost = player.IsHost,
+                    StableId = player.StableId,
+                    AvatarUid = player.AvatarUid,
+                }),
+            });
+        }
+
+        /// <summary>Client: one roster entry arrived (the message still reaches ServerMessage).</summary>
+        private void ApplyPlayerJoin(MessageDTO message)
+        {
+            var info = AncientCompressor.Decompress<PlayerInfoDTO>(message.Message);
+            if (info == null || info.PlayerId == 0) return;
+            MergePlayerInfo(info);
+        }
+
+        /// <summary>Merge a roster entry: add, or update the fields that were sent.</summary>
+        private Player MergePlayerInfo(PlayerInfoDTO info)
+        {
+            var player = _session.Players.GetOrAdd(
+                new PlayerId(info.PlayerId), info.DisplayName, info.IsHost);
+            if (info.AvatarUid != Guid.Empty)
+                _session.Players.SetAvatarUid(player.Id, info.AvatarUid);
+            return player;
+        }
+
+        /// <summary>Client: a player left; drop the roster entry.</summary>
+        private void ApplyPlayerLeave(MessageDTO message)
+        {
+            var dto = AncientCompressor.Decompress<PlayerLeaveDTO>(message.Message);
+            if (dto == null || dto.PlayerId == 0) return;
+            _session.Players.Remove(new PlayerId(dto.PlayerId));
         }
 
         /// <summary>
@@ -567,8 +827,57 @@ namespace V12.Core
                 && data[data.Length - 1] == 0;
         }
 
+        /// <summary>
+        /// Consumes one chunk of a chunked join snapshot. Returns true while the
+        /// snapshot is still incomplete; false when the message is not a chunk
+        /// (legacy full snapshot) or when the last chunk was just reassembled
+        /// into <c>message.Message</c>. Chunks travel ReliableOrdered on one
+        /// channel, so they arrive in order; the index check only restarts on a
+        /// genuinely new or broken sequence.
+        /// </summary>
+        private bool TryConsumeSnapshotChunk(MessageDTO message)
+        {
+            byte[]? data = message.Message;
+            if (data == null || data.Length < SnapshotChunkHeaderSize) return false;
+            if (data[0] != SnapshotChunkMagic[0] || data[1] != SnapshotChunkMagic[1] ||
+                data[2] != SnapshotChunkMagic[2] || data[3] != SnapshotChunkMagic[3])
+                return false;
+
+            int total = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(4));
+            int index = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(8));
+            if (total <= 0 || index < 0 || index >= total) return false;
+
+            if (index == 0 || _incomingSnapshot == null ||
+                _incomingSnapshotChunks != total || _incomingSnapshotReceived != index)
+            {
+                _incomingSnapshot?.Dispose();
+                _incomingSnapshot = new MemoryStream();
+                _incomingSnapshotChunks = total;
+                _incomingSnapshotReceived = 0;
+            }
+
+            _incomingSnapshot.Write(data, SnapshotChunkHeaderSize, data.Length - SnapshotChunkHeaderSize);
+            _incomingSnapshotReceived++;
+
+            if (_incomingSnapshotReceived < _incomingSnapshotChunks)
+                return true;
+
+            message.Message = _incomingSnapshot.ToArray();
+            _incomingSnapshot.Dispose();
+            _incomingSnapshot = null;
+            _incomingSnapshotChunks = 0;
+            _incomingSnapshotReceived = 0;
+            return false;
+        }
+
         private void ApplyWorldSync(MessageDTO message)
         {
+            // A full snapshot supersedes any partially received chunked one.
+            _incomingSnapshot?.Dispose();
+            _incomingSnapshot = null;
+            _incomingSnapshotChunks = 0;
+            _incomingSnapshotReceived = 0;
+
             var incoming = AncientCompressor.Decompress<World>(message.Message);
             if (incoming == null) return;
 
@@ -598,6 +907,14 @@ namespace V12.Core
 
             _session.World.ReplaceFrom(incoming);
 
+            // Peer-local preserved elements carry this peer's sequential ids,
+            // which overlap the host's numeric id space. Renumber any that
+            // collide with an incoming id (identity is the uid) or the world
+            // id index silently shadows the replicated element.
+            var incomingIds = new HashSet<long>();
+            foreach (var root in _session.World.Root)
+                CollectElementIds(root, incomingIds);
+
             foreach (var preserved in localOnly)
             {
                 var parent = ResolveParent(_session.World, preserved.ParentPath);
@@ -606,6 +923,9 @@ namespace V12.Core
                 else
                     _session.World.AddElement(preserved.Element);
             }
+
+            foreach (var preserved in localOnly)
+                RenumberCollidingSubtree(preserved.Element, incomingIds);
 
             _session.World.SpawnPosition = incoming.SpawnPosition;
             _session.Sync.Refresh();
@@ -715,7 +1035,9 @@ namespace V12.Core
                 {
                     Id = update.Id,
                     WorldId = update.WorldId,
-                    Uid = update.Uid,
+                    // Uid (like Name/Description) is host-authoritative:
+                    // relay the pose only. A client-supplied identity here
+                    // would rewrite the element's key in the authority map.
                     Position = update.Position,
                     Rotation = update.Rotation,
                     Scale = update.Scale,
@@ -753,7 +1075,11 @@ namespace V12.Core
 
                     if (update.Name != null) element.Name = update.Name;
                     if (update.Description != null) element.Description = update.Description;
-                    if (update.Uid != Guid.Empty) element.Uid = update.Uid;
+                    // Fill a missing identity, never rewrite an existing one:
+                    // authority is keyed by Uid, so an update must not be able
+                    // to re-key an element.
+                    if (update.Uid != Guid.Empty && element.Uid == Guid.Empty)
+                        element.Uid = update.Uid;
 
                     var transform = element.LocalTransform;
                     transform.Position = update.Position;
@@ -783,14 +1109,34 @@ namespace V12.Core
                     // a duplicate: AddChild on the host queues remove+create and
                     // the create cancels the pending delete, so without this the
                     // element silently stayed under its old parent with a
-                    // transform meant for the new one.
-                    if (_session.World.FindElementById(create.Element.Id) is { } existing)
+                    // transform meant for the new one. Identity is the uid: a
+                    // peer-local element (preserved rig, locally generated
+                    // chunks) shares the host's numeric id space, so an id
+                    // match alone can be an unrelated squatter.
+                    IWorldElement? existing = null;
+                    if (create.Element.Uid != Guid.Empty)
+                        existing = V12.Core.References.ReferenceResolver.FindElementByUid(_session.World, create.Element.Uid);
+                    if (existing == null && create.Element.Uid == Guid.Empty)
+                        existing = _session.World.FindElementById(create.Element.Id);
+
+                    if (existing != null)
                     {
                         if (parent != null && !ReferenceEquals(existing.Parent, parent))
                             parent.AddChild(existing);
                         else if (parent == null && existing.Parent != null)
                             _session.World.AddElement(existing);
                         continue;
+                    }
+
+                    // Genuine create. A peer-local squatter may hold the
+                    // incoming id; renumber it (and any colliding descendants)
+                    // out of the way first, or the world id index shadows the
+                    // incoming element and every later id-keyed update misses.
+                    if (create.Element.Id != 0 && _session.World.FindElementById(create.Element.Id) is { } squatter)
+                    {
+                        var incomingIds = new HashSet<long>();
+                        CollectDtoIds(create.Element, incomingIds);
+                        RenumberCollidingSubtree(squatter, incomingIds);
                     }
 
                     var element = AncientCompressor.DecompressElement(create.Element);
@@ -901,6 +1247,62 @@ namespace V12.Core
             path.RemoveAt(path.Count - 1);
         }
 
+        private static void CollectElementIds(IWorldElement element, HashSet<long> ids)
+        {
+            if (element == null) return;
+            ids.Add(element.Id);
+            if (element.Children == null) return;
+            foreach (var child in element.Children)
+                CollectElementIds(child, ids);
+        }
+
+        private static void CollectDtoIds(ElementSyncDTO dto, HashSet<long> ids)
+        {
+            if (dto == null) return;
+            ids.Add(dto.Id);
+            if (dto.Children == null) return;
+            foreach (var child in dto.Children)
+                CollectDtoIds(child, ids);
+        }
+
+        /// <summary>
+        /// Renumber every element in <paramref name="subtree"/> whose id
+        /// collides with <paramref name="takenIds"/>. Peer-local elements
+        /// (preserved rig, locally generated chunks) share the host's numeric
+        /// id space, so a host id arriving here can already be held by an
+        /// unrelated local element; left alone, the world id index shadows
+        /// the replicated element and id-keyed updates miss or misapply.
+        /// Detach/renumber/reattach keeps the index consistent.
+        /// </summary>
+        private void RenumberCollidingSubtree(IWorldElement subtree, HashSet<long> takenIds)
+        {
+            var edits = new List<(IWorldElement Element, IWorldElement? Parent)>();
+            var stack = new Stack<(IWorldElement Element, IWorldElement? Parent)>();
+            stack.Push((subtree, subtree.Parent));
+            while (stack.Count > 0)
+            {
+                var (el, parent) = stack.Pop();
+                edits.Add((el, parent));
+                if (el.Children == null) continue;
+                foreach (var child in el.Children)
+                    stack.Push((child, el));
+            }
+
+            foreach (var (el, parent) in edits)
+            {
+                if (!takenIds.Contains(el.Id)) continue;
+
+                if (parent != null) parent.RemoveChild(el);
+                else _session.World.RemoveElement(el);
+
+                el.Id = Element.AllocateElementId();
+                takenIds.Add(el.Id);
+
+                if (parent != null) parent.AddChild(el);
+                else _session.World.AddElement(el);
+            }
+        }
+
         private static IWorldElement? ResolveParent(World world, string[] parentPath)
         {
             IWorldElement? current = null;
@@ -934,6 +1336,9 @@ namespace V12.Core
         {
             if (_disposed) return;
             _disposed = true;
+
+            _incomingSnapshot?.Dispose();
+            _incomingSnapshot = null;
 
             _session.Cables.OnMessageReceived -= OnMessageReceived;
             _syncBridge.Dispose();

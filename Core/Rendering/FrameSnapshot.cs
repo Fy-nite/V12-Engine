@@ -53,6 +53,14 @@ namespace V12.Core.Rendering
         /// </summary>
         public long ViewId;
 
+        /// <summary>
+        /// Views this renderable is excluded from, as RenderViewComponent
+        /// element ids. Null or empty means no exclusions. When set, the
+        /// producer emits one draw item per remaining matching view so the
+        /// element still renders everywhere else.
+        /// </summary>
+        public long[]? ExcludedViewIds;
+
         public Matrix4x4 Transform;
         public Matrix4x4 LocalTransform;
         public bool HasLocalTransform;

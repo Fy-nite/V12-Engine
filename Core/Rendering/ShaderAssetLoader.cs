@@ -14,6 +14,12 @@ namespace V12.Core.Rendering;
 /// no name is present the file name without its extension is used, so
 /// <c>Shaders/toon.v12shader</c> is <c>shader://toon</c>.
 ///
+/// The manifest's top-level <c>glsl</c> value is a path to the shader source
+/// file, resolved relative to the manifest, so <c>toon.v12shader</c> ships
+/// next to a real <c>toon.glsl</c> with full editor/LSP support. The
+/// <c>.glsl</c> file must sit beside the manifest everywhere the manifest
+/// goes (loose directory, pak assets, embedded resources).
+///
 /// Hosts call this during startup, before the first frame; a gamepak can also
 /// call <see cref="ShaderAssetRegistry.RegisterJson"/> directly for shaders it
 /// generates at runtime.
@@ -80,13 +86,55 @@ public static class ShaderAssetLoader
         {
             string json = File.ReadAllText(path);
             string uri = Scheme + ResolveName(json, path);
-            ShaderAssetRegistry.Instance.RegisterJson(uri, json);
+            string? glslSource = ResolveGlslSource(json, path);
+            ShaderAssetRegistry.Instance.RegisterJson(uri, json, glslSource);
             return true;
         }
         catch (Exception ex)
         {
             GameRoot.Log?.Warning(ex, "[Shader] Could not load '{Path}'", path);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads the manifest's <c>glsl</c> sibling file. Returns null for legacy
+    /// manifests with inline sources (the registry handles those itself).
+    /// Throws when the referenced file is missing so the failure is loud
+    /// instead of a silent fallback at render time.
+    /// </summary>
+    private static string? ResolveGlslSource(string json, string manifestPath)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("glsl", out var glslElement) ||
+                glslElement.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+
+            string? value = glslElement.GetString();
+            if (string.IsNullOrWhiteSpace(value) ||
+                ShaderAssetRegistry.LooksLikeInlineSource(value!))
+            {
+                return null;
+            }
+
+            string directory = Path.GetDirectoryName(Path.GetFullPath(manifestPath)) ?? ".";
+            string fullPath = Path.GetFullPath(Path.Combine(directory, value!));
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException(
+                    $"Shader manifest '{manifestPath}' references missing GLSL file '{value}' (resolved to '{fullPath}').",
+                    fullPath);
+            }
+
+            return File.ReadAllText(fullPath);
+        }
+        catch (JsonException)
+        {
+            return null; // The registry reports the parse error with the manifest URI.
         }
     }
 

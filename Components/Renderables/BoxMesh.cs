@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.Interfaces.Renderer;
+using V12.Core.UI;
 
 namespace V12.Components.Renderables
 {
@@ -141,6 +142,13 @@ namespace V12.Components.Renderables
                 // Left
                 20, 21, 22, 20, 22, 23,
             };
+        }
+
+        public override void BuildInspector(IInspector inspector)
+        {
+            inspector.Section("Box Mesh");
+            inspector.Vector3("Size", () => Size, v => Size = (Vector3)v);
+            MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public override IWorldElement BuildUI()

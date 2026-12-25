@@ -16,7 +16,7 @@ namespace V12.Core.NetworkCable
         /// <summary>Channel 0: reliable, ordered - lifecycle and imperative messages.</summary>
         public const byte ReliableChannel = 0;
 
-        /// <summary>Channel 1: unreliable - continuous, self-correcting state updates.</summary>
+        /// <summary>Channel 1: unreliable/sequenced - continuous, self-correcting state updates.</summary>
         public const byte UnreliableChannel = 1;
 
         /// <summary>
@@ -28,7 +28,7 @@ namespace V12.Core.NetworkCable
         public const byte VoiceChannel = 2;
 
         /// <summary>
-        /// Channels the NetManager must enable. LiteNetLib 1.1 defaults
+        /// Channels the NetManager must enable. LiteNetLib 2.x still defaults
         /// <c>ChannelsCount</c> to 1, and any send on a channel at or above the count
         /// indexes past the channel array: reliable/unreliable/voice traffic would be
         /// dropped (and voice throws). Three is the highest channel index plus one.
@@ -39,8 +39,9 @@ namespace V12.Core.NetworkCable
         /// Pick the LiteNetLib delivery method and channel for a message type. Lifecycle
         /// messages (join/leave/archive/sync/delta/removal/rpc) must arrive exactly once
         /// and in order. Continuous state (WorldUpdate, element updates, PlayerSync,
-        /// Heartbeat) is self-correcting at the sync rate, so it goes unreliable to keep
-        /// it from ever head-of-line blocking the reliable channel.
+        /// Heartbeat) is self-correcting at the sync rate, so it goes sequenced to keep
+        /// it from ever head-of-line blocking the reliable channel; a stale or reordered
+        /// state packet is dropped instead of applied late.
         /// </summary>
         public static (DeliveryMethod Method, byte Channel) DeliveryFor(MessageDTO message)
         {
@@ -67,6 +68,7 @@ namespace V12.Core.NetworkCable
                 case MessageType.Event:
                 case MessageType.EntityAuthority:
                 case MessageType.EntityAuthorityRequest:
+                case MessageType.PlayerProfile:
                     return (DeliveryMethod.ReliableOrdered, ReliableChannel);
 
                 case MessageType.WorldUpdate:
@@ -74,21 +76,26 @@ namespace V12.Core.NetworkCable
                 case MessageType.PlayerSync:
                 case MessageType.Heartbeat:
                 default:
-                    return (DeliveryMethod.Unreliable, UnreliableChannel);
+                    return (DeliveryMethod.Sequenced, UnreliableChannel);
             }
         }
 
         /// <summary>
         /// Delivery selection aware of the serialized payload size. LiteNetLib
-        /// fragments only reliable delivery methods; Unreliable and
-        /// ReliableSequenced packets over the MTU (<see cref="NetConstants.MaxUnreliableDataSize"/>)
-        /// throw <see cref="TooBigPacketException"/> instead of being sent. Any
-        /// payload that would exceed that cap is escalated to
-        /// <see cref="DeliveryMethod.ReliableOrdered"/> on the reliable channel,
-        /// where LiteNetLib splits it into MTU-sized fragments and reassembles on
-        /// the receiver. Continuous state is normally small and stays Unreliable;
-        /// the escalation is a safety net so a single large element or component
-        /// (e.g. a script source) can never wedge the state stream.
+        /// fragments only reliable delivery methods; Unreliable, Sequenced and
+        /// ReliableSequenced packets over the peer's MTU throw
+        /// <see cref="TooBigPacketException"/> instead of being sent. Any payload
+        /// that would exceed the single-packet cap is escalated to
+        /// <see cref="DeliveryMethod.ReliableUnordered"/> on the <em>same</em>
+        /// channel, where LiteNetLib splits it into MTU-sized fragments and
+        /// reassembles on the receiver.
+        /// <para>
+        /// ReliableUnordered (not ReliableOrdered on the lifecycle channel) is
+        /// deliberate: state fragments must not enter the ordered lifecycle
+        /// channel, or one large state update would head-of-line block join/RPC
+        /// traffic. The unreliable channel accepts reliable-unordered messages
+        /// alongside sequenced ones, so the state stream stays contained.
+        /// </para>
         /// <para>
         /// <paramref name="payloadSize"/> must be the <em>serialized</em> size, i.e.
         /// after <see cref="AncientCompressor"/>: the codec Brotli-compresses
@@ -113,10 +120,20 @@ namespace V12.Core.NetworkCable
             using var _zone = V12Profiler.BeginZone("LiteNetWire.DeliveryFor(payloadSize)", V12Profiler.Colors.Runtime);
             var (method, channel) = DeliveryFor(message);
             if (payloadSize > maxSinglePacketSize &&
-                (method == DeliveryMethod.Unreliable || method == DeliveryMethod.ReliableSequenced))
-                return (DeliveryMethod.ReliableOrdered, ReliableChannel);
+                (method == DeliveryMethod.Unreliable ||
+                 method == DeliveryMethod.Sequenced ||
+                 method == DeliveryMethod.ReliableSequenced))
+                return (DeliveryMethod.ReliableUnordered, channel);
             return (method, channel);
         }
+
+        /// <summary>
+        /// Peer-aware overload: measures against the cap for the delivery method
+        /// <see cref="DeliveryFor(MessageDTO)"/> actually picked (Sequenced
+        /// carries a larger header than Unreliable, so the caps differ).
+        /// </summary>
+        public static (DeliveryMethod Method, byte Channel) DeliveryFor(MessageDTO message, int payloadSize, NetPeer peer)
+            => DeliveryFor(message, payloadSize, peer.GetMaxSinglePacketSize(DeliveryFor(message).Method));
 
         public static byte[] Serialize(MessageDTO message)
         {

@@ -45,9 +45,10 @@ namespace V12.Components.Renderables
             set
             {
                 _mesh = value;
-                // Capture the target component name for network round-trip
-                if (value is IComponent comp && !string.IsNullOrEmpty(comp.Name))
-                    MeshTargetName = comp.Name;
+                // Capture the target component name for network round-trip.
+                // Always overwrite so switching to an unnamed mesh cannot keep
+                // a stale target name from the previous mesh.
+                MeshTargetName = (value as IComponent)?.Name;
             }
         }
 
@@ -105,6 +106,8 @@ namespace V12.Components.Renderables
         public double[]? MeshNormals => Mesh?.MeshNormals;
 
         public double[]? MeshTangents => Mesh?.MeshTangents;
+
+        public double[]? MeshColors => Mesh?.MeshColors;
 
         public Material Material => Mesh?.Material;
 

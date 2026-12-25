@@ -1,7 +1,7 @@
 # V12 Networking Setup Guide
 
 ## Overview
-V12 now supports headless server hosting and client connections via TCP networking.
+V12 supports headless server hosting and client connections over UDP through LiteNetLib 2.
 
 For the value-level `SyncValue<T>` side channel, see
 [SYNC_VALUE_GUIDE.md](SYNC_VALUE_GUIDE.md). It covers declaration, publishing,
@@ -13,8 +13,8 @@ worker process model, see
 
 ## Architecture
 - **NetworkCables**: Thread-safe message queue system with event-based processing
-- **NetworkHost**: TCP server that accepts multiple clients and broadcasts messages
-- **NetworkClient**: TCP client that connects to a host and sends/receives messages
+- **NetworkHost**: LiteNetLib UDP server that accepts multiple clients and broadcasts messages
+- **NetworkClient**: LiteNetLib UDP client that connects to a host and sends/receives messages
 - **MessageDTO**: BSON-serialized message format with sender, type, and payload
 - **DirtyTracker**: Batches and sends only changed components/elements for efficient network sync
 
@@ -158,7 +158,7 @@ NetworkCables.Default.OnMessageReceived += (message) =>
 
 ## Protocol Details
 
-The session transport is LiteNetLib over UDP (`NetworkHost` / `NetworkClient`).
+The session transport is LiteNetLib 2 over UDP (`NetworkHost` / `NetworkClient`).
 The legacy transport prefixes a 4-byte length and sends `MessageDTO` on a stream.
 Either way the payload is BSON produced by `AncientCompressor`, which may add a
 Brotli layer (see [Compression and delivery](#compression-and-delivery)).

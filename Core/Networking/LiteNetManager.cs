@@ -155,7 +155,7 @@ namespace V12.Core.Networking
                 var msg = JsonSerializer.Deserialize<MessageDTO>(data);
                 if (msg != null)
                 {
-                    var remote = new RemoteMessage(peer.Id, msg, peer.EndPoint);
+                    var remote = new RemoteMessage(peer.Id, msg, new System.Net.IPEndPoint(peer.Address, peer.Port));
                     receiveQueue.Add(remote);
                 }
             }

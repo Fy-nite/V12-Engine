@@ -1799,6 +1799,7 @@ namespace V12.Core
                         WorldId = world.Id,
                         LayerMask = filter?.LayerMask ?? RenderLayers.Default,
                         ViewId = filter?.ViewId ?? 0,
+                        ExcludedViewIds = ExcludedViews(filter),
                         NodeType = SnapshotNodeType.Particle,
                         Transform = ElementPlacement.RenderWorldMatrix(element),
                         LocalTransform = ElementPlacement.RenderLocalMatrix(element),
@@ -1828,6 +1829,13 @@ namespace V12.Core
                 static int ToByte(float value) =>
                     (int)Math.Clamp(value * 255f + 0.5f, 0f, 255f);
 
+                // Copy, never hand the live list to the render thread: the
+                // snapshot must be immutable once captured.
+                static long[]? ExcludedViews(RenderFilterComponent? filter) =>
+                    filter != null && filter.ExcludedViewIds.Count > 0
+                        ? filter.ExcludedViewIds.ToArray()
+                        : null;
+
                 void EmitSnapshot(IWorldElement element, IRenderable renderable, HashSet<long> renderedElementIds)
                 {
                     var rs = new RenderableSnapshot();
@@ -1837,6 +1845,7 @@ namespace V12.Core
                     rs.WorldId = world.Id;
                     rs.LayerMask = filter?.LayerMask ?? RenderLayers.Default;
                     rs.ViewId = filter?.ViewId ?? 0;
+                    rs.ExcludedViewIds = ExcludedViews(filter);
                     rs.ViewportId = 0;
 
                     if (element.Parent != null)

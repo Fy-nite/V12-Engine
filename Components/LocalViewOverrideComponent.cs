@@ -148,20 +148,7 @@ public sealed class LocalViewOverrideComponent : ComponentBase
         // Authority is assigned to a body root, not each child. Walk up to the
         // first explicit assignment so attaching the override directly to a
         // skinned head part still resolves to the avatar that owns it.
-        bool hostSimulatesUnowned = session.Authority != WorldAuthority.Remote;
-        long localPlayerId = session.LocalPlayerId;
-
-        for (var current = element; current is not null; current = current.Parent)
-        {
-            long simulating = session.Authorities.GetSimulatingPlayer(world, current);
-            if (simulating != 0)
-                return simulating == localPlayerId;
-
-            if (hostSimulatesUnowned)
-                return true;
-        }
-
-        return false;
+        return session.IsSimulatedLocallyInTree(element);
     }
 
     private static void SetActive(IWorldElement element, bool active)

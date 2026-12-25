@@ -91,6 +91,7 @@ namespace V12.Components
             inspector.Float("Width", () => Width, v => Width = v);
             inspector.Float("Height", () => Height, v => Height = v);
             inspector.Float("Depth", () => Depth, v => Depth = v);
+            V12.Components.Renderables.MeshRendererSetup.AddInspectorButton(inspector, this);
         }
 
         public MeshShape Shape

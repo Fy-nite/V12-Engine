@@ -76,6 +76,15 @@ namespace V12.Core.Networking
         /// <summary>How often to rescan the world for newly attached SyncValues.</summary>
         public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromMilliseconds(250);
 
+        /// <summary>
+        /// Largest approximate SyncBatch message produced by one flush. A full
+        /// keyframe of a big world otherwise leaves as one multi-megabyte
+        /// reliable message: the transport cannot pace it, and every fragment
+        /// in it is exposed to a single stalled reliable window. Entries are
+        /// independent, so splitting is lossless.
+        /// </summary>
+        public int MaxBatchBytes { get; set; } = 32 * 1024;
+
         public SyncChannel(World? world = null, SyncRegistry? registry = null, bool subscribeToWorld = true)
         {
             World = world;
@@ -145,11 +154,33 @@ namespace V12.Core.Networking
             foreach (var value in dirty)
                 value.WriterId = _writerId;
 
-            var batch = SyncBatchBuilder.BuildBatch(dirty);
+            // Serialize each entry once, then pack entries into bounded batches.
+            // A giant keyframe split into MTU-friendly messages can be paced by
+            // the transport instead of leaving as one burst.
+            var entries = new List<(string Key, ReadOnlyMemory<byte> Payload)>();
+            int batchBytes = 0;
+            foreach (var value in dirty)
+            {
+                byte[] payload = value.ToByteArray();
+                entries.Add((value.Key, payload));
+                batchBytes += payload.Length + value.Key.Length + 8;
+
+                if (batchBytes >= MaxBatchBytes)
+                {
+                    SendBytes?.Invoke(SyncBatchBuilder.BuildBatch(entries));
+                    entries.Clear();
+                    batchBytes = 0;
+                }
+            }
+
+            if (entries.Count > 0)
+                SendBytes?.Invoke(SyncBatchBuilder.BuildBatch(entries));
+
+            // Only after every batch is handed over: a throw part-way leaves the
+            // values dirty and the next flush resends them (duplicates are safe,
+            // entries carry their version).
             foreach (var value in dirty)
                 value.ClearDirty();
-
-            SendBytes?.Invoke(batch);
         }
 
         /// <summary>Refresh if needed, then flush. Safe to call once per tick.</summary>

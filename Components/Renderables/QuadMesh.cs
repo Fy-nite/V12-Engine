@@ -3,6 +3,7 @@ using System;
 using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.Interfaces.Renderer;
+using V12.Core.UI;
 
 namespace V12.Components.Renderables
 {
@@ -53,6 +54,13 @@ namespace V12.Components.Renderables
         }
 
         private uint[] GenerateIndices() => new uint[] { 0, 1, 2, 0, 2, 3 };
+
+        public override void BuildInspector(IInspector inspector)
+        {
+            inspector.Section("Quad Mesh");
+            inspector.Vector2("Size", () => Size, v => Size = (Vector2)v);
+            MeshRendererSetup.AddInspectorButton(inspector, this);
+        }
 
         public override IWorldElement BuildUI() => throw new NotImplementedException();
     }
