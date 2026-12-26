@@ -317,9 +317,11 @@ namespace V12.Core.Networking
             // A child added before its parent was attached to a world will be
             // covered by the parent's subtree serialization when the parent's
             // create is sent — queueing it separately would emit a duplicate.
-            if (child.Parent == null || !IsAttachedToWorld(child.Parent)) return;
+            if (child.Parent == null) return;
+            var world = FindTrackedWorldFor(child.Parent);
+            if (world == null) return;
 
-            QueueCreate(child, child.Parent.Id, GetWorldFor(child));
+            QueueCreate(child, child.Parent.Id, world);
         }
 
         private void OnElementChildRemoved(IWorldElement child)
@@ -331,45 +333,36 @@ namespace V12.Core.Networking
             QueueDelete(child);
         }
 
-        private static World? GetWorldFor(IWorldElement? element)
+        /// <summary>
+        /// Find which world this tracker is watching that currently owns the
+        /// element. Deliberately does not consult a process-global game root:
+        /// a host and client in one process (or tests) can both exist at once,
+        /// and the owning root is the one whose world was passed to
+        /// <see cref="TrackWorld"/>.
+        /// </summary>
+        private World? FindTrackedWorldFor(IWorldElement? element)
         {
-            var g = GameRoot.Instance;
-            if (g == null || element == null) return null;
+            if (element == null) return null;
             var root = element.GetRoot();
             if (root == null) return null;
-            if (g.PersistentWorld._elementsById.ContainsKey(root.Id))
-                return g.PersistentWorld;
-            foreach (var w in g.Worlds)
-                if (w._elementsById.ContainsKey(root.Id))
-                    return w;
-            return g.SelectedWorld;
+
+            World[] worlds;
+            lock (_trackLock)
+                worlds = _worldAddedHandlers.Keys.ToArray();
+
+            foreach (var world in worlds)
+            {
+                if (world.ContainsElement(root))
+                    return world;
+            }
+            return null;
         }
 
-        private static string GetWorldNameFor(IWorldElement? element)
-            => GetWorldFor(element)?.WorldName ?? "";
+        private string GetWorldNameFor(IWorldElement? element)
+            => FindTrackedWorldFor(element)?.WorldName ?? "";
 
-        private static Guid GetWorldIdFor(IWorldElement? element)
-            => GetWorldFor(element)?.Id ?? Guid.Empty;
-
-        /// <summary>
-        /// True when the element's root is registered in a world's <c>_elementsById</c>
-        /// (i.e. it was added via <see cref="World.AddElement"/> or attached under such a
-        /// root). Roots built by direct <c>Root.Add</c> are not indexed, so they read as
-        /// unattached — that only matters for the host's capture path, and host worlds
-        /// are built through AddElement.
-        /// </summary>
-        private static bool IsAttachedToWorld(IWorldElement element)
-        {
-            var g = GameRoot.Instance;
-            if (g == null || element == null) return false;
-            var root = element.GetRoot();
-            if (root == null) return false;
-            if (g.PersistentWorld._elementsById.ContainsKey(root.Id)) return true;
-            foreach (var w in g.Worlds)
-                if (w._elementsById.ContainsKey(root.Id))
-                    return true;
-            return false;
-        }
+        private Guid GetWorldIdFor(IWorldElement? element)
+            => FindTrackedWorldFor(element)?.Id ?? Guid.Empty;
 
         /// <summary>
         /// Player representations are replicated through PlayerSync/RemotePlayerManager,
@@ -828,10 +821,39 @@ namespace V12.Core.Networking
         {
             if (component != null && _componentOwners.TryGetValue(component.Id, out var owner) && owner != null)
                 return owner;
+            if (component == null) return null;
 
-            var g = GameRoot.Instance;
-            if (g != null && component != null)
-                return g.FindElement(e => e.Components != null && e.Components.Any(c => c.Id == component.Id));
+            World[] worlds;
+            lock (_trackLock)
+                worlds = _worldAddedHandlers.Keys.ToArray();
+
+            foreach (var world in worlds)
+            {
+                world.Lock.EnterReadLock();
+                try
+                {
+                    foreach (var root in world.Root.ToArray())
+                    {
+                        var found = FindComponentOwner(root, component);
+                        if (found != null) return found;
+                    }
+                }
+                finally { world.Lock.ExitReadLock(); }
+            }
+            return null;
+        }
+
+        private static IWorldElement? FindComponentOwner(IWorldElement element, IComponent component)
+        {
+            if (element.Components != null &&
+                element.Components.Any(c => c.Id == component.Id))
+                return element;
+
+            foreach (var child in element.Children)
+            {
+                var found = FindComponentOwner(child, component);
+                if (found != null) return found;
+            }
             return null;
         }
 

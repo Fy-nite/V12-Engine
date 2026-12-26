@@ -197,8 +197,37 @@ namespace V12.Core.Networking
         }
 
         public static IWorldElement DecompressElement(ElementSyncDTO es)
+            => DecompressElement(es, null);
+
+        /// <summary>
+        /// Reconstruct an element subtree. When <paramref name="resolveExisting"/>
+        /// returns an element for a DTO, that live element is reused instead of
+        /// creating a second copy: its runtime state and components are kept, and
+        /// only the payload's children are reconciled under it (descendants are
+        /// matched the same way).
+        /// </summary>
+        public static IWorldElement DecompressElement(
+            ElementSyncDTO es, Func<ElementSyncDTO, IWorldElement?>? resolveExisting)
         {
             if (es == null) return null;
+
+            if (resolveExisting != null)
+            {
+                var existing = resolveExisting(es);
+                if (existing != null)
+                {
+                    if (es.Children != null)
+                    {
+                        foreach (var childDto in es.Children)
+                        {
+                            var child = DecompressElement(childDto, resolveExisting);
+                            if (child != null) existing.AddChild(child);
+                        }
+                    }
+                    return existing;
+                }
+            }
+
             var element = new V12.Core.Element(es.Name, es.Description);
             element.Id = es.Id;
             // An incoming pin wins only when it is set; never wipe a locally
@@ -227,7 +256,7 @@ namespace V12.Core.Networking
             {
                 foreach (var childDto in es.Children)
                 {
-                    var child = DecompressElement(childDto);
+                    var child = DecompressElement(childDto, resolveExisting);
                     if (child != null) element.AddChild(child);
                 }
             }

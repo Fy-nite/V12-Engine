@@ -1120,40 +1120,33 @@ namespace V12.Core
                     // transform meant for the new one. Identity is the uid: a
                     // peer-local element (preserved rig, locally generated
                     // chunks) shares the host's numeric id space, so an id
-                    // match alone can be an unrelated squatter.
-                    IWorldElement? existing = null;
-                    if (create.Element.Uid != Guid.Empty)
-                        existing = V12.Core.References.ReferenceResolver.FindElementByUid(_session.World, create.Element.Uid);
-                    if (existing == null && create.Element.Uid == Guid.Empty)
-                        existing = _session.World.FindElementById(create.Element.Id);
-
-                    if (existing != null)
-                    {
-                        if (parent != null && !ReferenceEquals(existing.Parent, parent))
-                            parent.AddChild(existing);
-                        else if (parent == null && existing.Parent != null)
-                            _session.World.AddElement(existing);
-                        continue;
-                    }
-
-                    // Genuine create. A peer-local squatter may hold the
-                    // incoming id; renumber it (and any colliding descendants)
-                    // out of the way first, or the world id index shadows the
-                    // incoming element and every later id-keyed update misses.
-                    if (create.Element.Id != 0 && _session.World.FindElementById(create.Element.Id) is { } squatter)
+                    // match alone can be an unrelated squatter. Descendants are
+                    // matched by the same rule: a fresh parent can carry an
+                    // already-replicated child in its subtree payload, and that
+                    // live child must be moved rather than duplicated.
+                    var existing = ResolveExistingElementForCreate(create.Element);
+                    if (existing == null &&
+                        create.Element.Id != 0 &&
+                        _session.World.FindElementById(create.Element.Id) is { } squatter)
                     {
                         var incomingIds = new HashSet<long>();
                         CollectDtoIds(create.Element, incomingIds);
                         RenumberCollidingSubtree(squatter, incomingIds);
                     }
 
-                    var element = AncientCompressor.DecompressElement(create.Element);
+                    var element = AncientCompressor.DecompressElement(
+                        create.Element, ResolveExistingElementForCreate);
                     if (element == null) continue;
 
                     if (parent != null)
-                        parent.AddChild(element);
-                    else
+                    {
+                        if (!ReferenceEquals(element.Parent, parent))
+                            parent.AddChild(element);
+                    }
+                    else if (element.Parent != null || !_session.World.Root.Contains(element))
+                    {
                         _session.World.AddElement(element);
+                    }
                 }
 
                 foreach (var deleteId in delta.Deletes)
@@ -1164,6 +1157,16 @@ namespace V12.Core
                     _session.World.DestroyElement(element);
                 }
             });
+        }
+
+        private IWorldElement? ResolveExistingElementForCreate(ElementSyncDTO dto)
+        {
+            if (dto == null) return null;
+            if (dto.Uid != Guid.Empty)
+                return V12.Core.References.ReferenceResolver.FindElementByUid(_session.World, dto.Uid);
+            if (dto.Id != 0)
+                return _session.World.FindElementById(dto.Id);
+            return null;
         }
 
         private void ApplyEntityAuthority(MessageDTO message)
