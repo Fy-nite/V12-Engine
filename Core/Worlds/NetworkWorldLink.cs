@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Numerics;
 using V12.Core.Core.Interfaces;
 using V12.Core.NetworkCable;
 using V12.Core.Networking;
@@ -26,6 +27,8 @@ namespace V12.Core
         private NetworkClient? _client;
         private bool _disposed;
         private bool _disconnected;
+        private bool _originRequestPending;
+        private Action<World, Vector3>? _originRebasedHandler;
 
         // Chunked join snapshot: "V12S" magic, chunk count, chunk index, then
         // compressed world bytes. Chunking is what lets the transport pace the
@@ -141,16 +144,19 @@ namespace V12.Core
         }
 
         /// <summary>Start a world host listening on <paramref name="port"/> on every interface.</summary>
-        public static NetworkWorldLink Host(WorldSession session, int port)
-            => Host(session, IPAddress.Any, port);
+        public static NetworkWorldLink Host(WorldSession session, int port, string? localPlayerName = null)
+            => Host(session, IPAddress.Any, port, localPlayerName);
 
         /// <summary>
         /// Start a world host listening only on <paramref name="bindAddress"/>.
         /// <see cref="IPAddress.Any"/> is every IPv4 interface.
         /// </summary>
-        public static NetworkWorldLink Host(WorldSession session, IPAddress bindAddress, int port)
+        public static NetworkWorldLink Host(WorldSession session, IPAddress bindAddress, int port,
+            string? localPlayerName = null)
         {
             var link = new NetworkWorldLink(session, isHost: true);
+            if (!string.IsNullOrWhiteSpace(localPlayerName))
+                link.LocalPlayerName = localPlayerName;
             link.StartHost(bindAddress, port);
             return link;
         }
@@ -160,13 +166,17 @@ namespace V12.Core
         /// (an IP literal, host name, or <c>any</c> for every interface).
         /// See <see cref="NetworkHost.ResolveBindAddress"/>.
         /// </summary>
-        public static NetworkWorldLink Host(WorldSession session, string bindAddress, int port)
-            => Host(session, NetworkHost.ResolveBindAddress(bindAddress), port);
+        public static NetworkWorldLink Host(WorldSession session, string bindAddress, int port,
+            string? localPlayerName = null)
+            => Host(session, NetworkHost.ResolveBindAddress(bindAddress), port, localPlayerName);
 
         /// <summary>Connect a client session to a world host.</summary>
-        public static NetworkWorldLink Connect(WorldSession session, string host, int port)
+        public static NetworkWorldLink Connect(WorldSession session, string host, int port,
+            string? localPlayerName = null)
         {
             var link = new NetworkWorldLink(session, isHost: false);
+            if (!string.IsNullOrWhiteSpace(localPlayerName))
+                link.LocalPlayerName = localPlayerName;
             link.StartClient(host, port);
             return link;
         }
@@ -193,6 +203,8 @@ namespace V12.Core
             _host.OnClientConnected += OnClientConnected;
             _host.OnClientDisconnected += OnClientDisconnected;
             _host.VoiceReceived += OnHostVoiceReceived;
+            _originRebasedHandler = (_, shift) => BroadcastOriginShift(shift);
+            _session.World.OriginRebased += _originRebasedHandler;
             _host.OnStartFailed += ex =>
                 GameRoot.Log.Error(ex, "World host '{World}' failed to start", _session.World.WorldName);
             _ = _host.StartAsync();
@@ -599,6 +611,101 @@ namespace V12.Core
                 HandlePlayerProfile(message);
                 return;
             }
+
+            // A client asking the host to re-centre the shared floating-origin
+            // bubble (its local player crossed the threshold).
+            if (message.MessageType == MessageType.WorldOriginRequest)
+            {
+                long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
+                if (playerId != 0)
+                    HandleOriginRequest(message);
+            }
+        }
+
+        private void BroadcastOriginShift(Vector3 shift)
+        {
+            if (!_isHost || _disposed || _host == null) return;
+            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
+                return;
+            if (shift.LengthSquared() < 1e-4f) return;
+
+            _session.Cables.SendData(new MessageDTO
+            {
+                Sender = new Uri("networkcables://worldhost"),
+                MessageType = MessageType.WorldOriginShift,
+                Message = AncientCompressor.Compress(new WorldOriginShiftDTO
+                {
+                    X = shift.X,
+                    Y = shift.Y,
+                    Z = shift.Z,
+                }),
+            });
+        }
+
+        private void HandleOriginRequest(MessageDTO message)
+        {
+            var dto = AncientCompressor.Decompress<WorldOriginShiftDTO>(message.Message);
+            if (dto == null) return;
+
+            var shift = new Vector3(dto.X, dto.Y, dto.Z);
+            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
+                return;
+            // A vertical shift would move the ground/player height; only the
+            // horizontal bubble recentre is meaningful here. Cap it to the order
+            // of the bubble scale so a bad client request cannot throw the world
+            // arbitrarily far.
+            float horizontal = shift.X * shift.X + shift.Z * shift.Z;
+            if (horizontal < 1f || horizontal > 4_000_000f)
+                return;
+
+            _session.World.RebaseOrigin(new Vector3(shift.X, 0f, shift.Z));
+        }
+
+        private void ApplyOriginShift(MessageDTO message)
+        {
+            var dto = AncientCompressor.Decompress<WorldOriginShiftDTO>(message.Message);
+            if (dto == null) return;
+
+            var shift = new Vector3(dto.X, dto.Y, dto.Z);
+            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
+                return;
+
+            _originRequestPending = false;
+            if (_session.World.RebaseOrigin(new Vector3(shift.X, 0f, shift.Z)))
+                GameRoot.Log?.Information(
+                    "World '{World}' applied host origin shift ({X:F1}, {Z:F1}); origin now ({OX:F1}, {OZ:F1}).",
+                    _session.World.WorldName, shift.X, shift.Z,
+                    _session.World.Origin.X, _session.World.Origin.Z);
+        }
+
+        /// <summary>
+        /// Client: ask the host to re-centre the shared floating-origin bubble by
+        /// <paramref name="shift"/> (the local player's horizontal position).
+        /// The host applies it and broadcasts the authoritative shift back; the
+        /// client's bubble component waits for that message instead of rebasing
+        /// on its own, so every peer stays in one coordinate frame.
+        /// </summary>
+        public bool RequestOriginRebase(Vector3 shift)
+        {
+            if (_isHost || _disposed || _originRequestPending) return false;
+            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
+                return false;
+            float horizontal = shift.X * shift.X + shift.Z * shift.Z;
+            if (horizontal < 1f) return false;
+
+            bool sent = SendToServer(new MessageDTO
+            {
+                Sender = new Uri("networkcables://client"),
+                MessageType = MessageType.WorldOriginRequest,
+                Message = AncientCompressor.Compress(new WorldOriginShiftDTO
+                {
+                    X = shift.X,
+                    Y = shift.Y,
+                    Z = shift.Z,
+                }),
+            });
+            if (sent) _originRequestPending = true;
+            return sent;
         }
 
         private void OnMessageReceived(MessageDTO message)
@@ -657,6 +764,9 @@ namespace V12.Core
                         break;
                     case MessageType.EntityAuthority:
                         ApplyEntityAuthority(message);
+                        break;
+                    case MessageType.WorldOriginShift:
+                        ApplyOriginShift(message);
                         break;
                     case MessageType.PlayerWelcome:
                         // The link is the only place that knows the server's
@@ -914,6 +1024,9 @@ namespace V12.Core
             _session.World.DetachAll();
 
             _session.World.ReplaceFrom(incoming);
+            // ReplaceFrom copies only the element tree; carry the host's
+            // double-precision floating-origin bubble across too.
+            _session.World.RestoreOrigin(incoming.Origin, incoming.OriginRebaseCount);
 
             // Peer-local preserved elements carry this peer's sequential ids,
             // which overlap the host's numeric id space. Renumber any that
@@ -1350,6 +1463,12 @@ namespace V12.Core
 
             _session.Cables.OnMessageReceived -= OnMessageReceived;
             _syncBridge.Dispose();
+
+            if (_originRebasedHandler != null)
+            {
+                _session.World.OriginRebased -= _originRebasedHandler;
+                _originRebasedHandler = null;
+            }
 
             if (_host != null)
             {

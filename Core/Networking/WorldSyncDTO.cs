@@ -13,7 +13,25 @@ namespace V12.Core.Networking
         /// <summary>Stable world id. Empty on payloads from older peers.</summary>
         public Guid WorldId { get; set; }
         public string? WorldName { get; set; }
+        /// <summary>Double-precision floating-origin bubble of the host snapshot.</summary>
+        public double OriginX { get; set; }
+        public double OriginY { get; set; }
+        public double OriginZ { get; set; }
+        public int OriginRebaseCount { get; set; }
         public List<ElementSyncDTO> Elements { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Floating-origin recentre delta. The host broadcasts the same local shift
+    /// it passed to <c>World.RebaseOrigin</c>; a client uses its own
+    /// <c>RebaseOrigin</c> for a request so the host can arbitrate one shared
+    /// bubble for every peer.
+    /// </summary>
+    public class WorldOriginShiftDTO
+    {
+        public float X { get; set; }
+        public float Y { get; set; }
+        public float Z { get; set; }
     }
 
     public class ElementSyncDTO

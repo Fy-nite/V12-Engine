@@ -69,6 +69,8 @@ namespace V12.Core.NetworkCable
                 case MessageType.EntityAuthority:
                 case MessageType.EntityAuthorityRequest:
                 case MessageType.PlayerProfile:
+                case MessageType.WorldOriginShift:
+                case MessageType.WorldOriginRequest:
                     return (DeliveryMethod.ReliableOrdered, ReliableChannel);
 
                 case MessageType.WorldUpdate:

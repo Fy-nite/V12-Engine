@@ -30,6 +30,8 @@ namespace V12.Core.Networking
         PlayerWelcome,
         EntityAuthority, // Which player simulates which element; host-authoritative
         EntityAuthorityRequest, // Client asks the host to hand it an element
-        PlayerProfile // Client tells the host its display name / stable id
+        PlayerProfile, // Client tells the host its display name / stable id
+        WorldOriginShift, // Host -> clients: re-centre the floating-origin bubble
+        WorldOriginRequest // Client -> host: ask to re-centre the shared bubble
     }
 }
