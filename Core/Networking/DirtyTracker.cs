@@ -410,11 +410,19 @@ namespace V12.Core.Networking
                 foreach (var pc in _pendingCreates)
                     if (ReferenceEquals(pc.Element, element)) return;
 
-                // An ancestor is already pending a create → this element is covered by
-                // that ancestor's subtree serialization, so skip it (avoids duplicates).
+                // A fresh ancestor create serializes its current subtree, so a
+                // descendant already inside it needs no separate create — and any
+                // delete queued while moving within that subtree was for an element
+                // peers never received separately. A reparent ancestor create
+                // discards its payload on the receiver, so descendants still need
+                // their own creates to convey moves.
                 for (var anc = element.Parent; anc != null; anc = anc.Parent)
                     foreach (var pc in _pendingCreates)
-                        if (ReferenceEquals(pc.Element, anc)) return;
+                        if (ReferenceEquals(pc.Element, anc) && !pc.IsReparent)
+                        {
+                            _pendingDeletes.Remove(element.Id);
+                            return;
+                        }
 
                 // A prior pending delete of the same id is cancelled by this create.
                 // That means the element already existed on peers, so this create
