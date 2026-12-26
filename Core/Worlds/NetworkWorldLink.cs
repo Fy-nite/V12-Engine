@@ -1153,10 +1153,7 @@ namespace V12.Core
                     var element = _session.World.FindElementById(deleteId);
                     if (element == null) continue;
 
-                    if (element.Parent != null)
-                        element.Parent.RemoveChild(element);
-                    else
-                        _session.World.RemoveElement(element);
+                    _session.World.DestroyElement(element);
                 }
             });
         }

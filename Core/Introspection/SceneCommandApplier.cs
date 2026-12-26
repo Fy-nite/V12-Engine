@@ -169,10 +169,7 @@ namespace V12.Core.Introspection
             world.Lock.EnterWriteLock();
             try
             {
-                if (element.Parent is { } parent)
-                    parent.RemoveChild(element);
-                else
-                    world.RemoveElement(element);
+                world.DestroyElement(element);
             }
             finally
             {
