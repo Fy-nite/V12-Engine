@@ -235,6 +235,12 @@ namespace V12.Core
                     var lt = root.LocalTransform;
                     lt.Position -= localShift;
                     root.LocalTransform = lt;
+
+                    // Render interpolation stores the previous and current local
+                    // poses of every root. Move them with the rebase so the frame
+                    // that straddles the shift does not interpolate across it.
+                    if (root is Element rootElement)
+                        rootElement.ShiftRenderPose(-localShift);
                 }
 
                 SpawnPosition -= localShift;

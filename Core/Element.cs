@@ -208,6 +208,19 @@ namespace V12.Core
         }
 
         /// <summary>
+        /// Shift both interpolation endpoints by <paramref name="delta"/>. A
+        /// floating-origin rebase rewrites the local coordinates of this element
+        /// mid-step; moving the stored endpoints with it keeps the rendered pose
+        /// continuous instead of interpolating across the rebase jump.
+        /// </summary>
+        internal void ShiftRenderPose(Vector3 delta)
+        {
+            if (!_hasRenderPose) return;
+            _renderPoseFrom.Position += delta;
+            _renderPoseTo.Position += delta;
+        }
+
+        /// <summary>
         /// Element-local matrix for rendering: interpolated when the host opted
         /// into render interpolation, otherwise exactly the current local.
         /// </summary>
