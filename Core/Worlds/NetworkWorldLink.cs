@@ -1331,12 +1331,101 @@ namespace V12.Core
                     var existing = componentDto != null
                         ? element.Components.FirstOrDefault(c => c.Id == incoming.Id)
                         : null;
+                    if (existing != null && TryCopyComponentState(incoming, existing))
+                    {
+                        // Update the live component in place. Replacing the instance
+                        // orphans every reference held elsewhere: SyncFieldBinder
+                        // registrations, [Sync] value bindings, and components that
+                        // cache sibling components (sun light -> clock, rigs -> body,
+                        // renderers -> mesh/material) would all point at a detached
+                        // copy that stops receiving updates.
+                        existing.RaiseDirty();
+                        continue;
+                    }
+
                     if (existing != null)
                         element.RemoveComponent(existing);
 
                     element.AddComponent(incoming);
                 }
             });
+        }
+
+        /// <summary>
+        /// Copy the serialized state of <paramref name="source"/> onto the live
+        /// <paramref name="target"/> instance when both are the same concrete
+        /// component type. Uses the BSON class map so exactly the members the
+        /// snapshot carries (public properties, public fields, BsonElement
+        /// members) are copied; live-only members (delegates, SyncValue
+        /// handles, owner/identity) are skipped. Returns false when the types
+        /// differ, in which case the caller falls back to replacing.
+        /// </summary>
+        private static bool TryCopyComponentState(IComponent source, IComponent target)
+        {
+            if (source == null || target == null) return false;
+            var type = target.GetType();
+            if (type != source.GetType()) return false;
+
+            MongoDB.Bson.Serialization.BsonClassMap classMap;
+            try
+            {
+                // Make sure the class map exists before looking it up.
+                _ = MongoDB.Bson.Serialization.BsonSerializer.LookupSerializer(type);
+                classMap = MongoDB.Bson.Serialization.BsonClassMap.LookupClassMap(type);
+            }
+            catch
+            {
+                return false;
+            }
+            if (classMap == null) return false;
+
+            bool any = false;
+            foreach (var memberMap in classMap.AllMemberMaps)
+            {
+                var member = memberMap.MemberInfo;
+                if (member == null) continue;
+                if (member.Name is "Id" or "Owner" or "EntityId") continue;
+
+                try
+                {
+                    if (member is System.Reflection.PropertyInfo property)
+                    {
+                        var getter = property.GetMethod;
+                        var setter = property.SetMethod;
+                        if (getter == null || setter == null) continue;
+                        var propertyType = property.PropertyType;
+                        if (typeof(MulticastDelegate).IsAssignableFrom(propertyType)) continue;
+                        if (typeof(ISyncValue).IsAssignableFrom(propertyType)) continue;
+
+                        var value = getter.Invoke(source, null);
+                        setter.Invoke(target, new[] { value });
+                        any = true;
+                    }
+                    else if (member is System.Reflection.FieldInfo field)
+                    {
+                        if (field.IsStatic || field.IsInitOnly || field.IsLiteral) continue;
+                        var fieldType = field.FieldType;
+                        if (typeof(MulticastDelegate).IsAssignableFrom(fieldType)) continue;
+                        if (typeof(ISyncValue).IsAssignableFrom(fieldType)) continue;
+
+                        field.SetValue(target, field.GetValue(source));
+                        any = true;
+                    }
+                }
+                catch
+                {
+                    // A single unconvertible or side-effecting member must not
+                    // lose the rest of the update.
+                }
+            }
+
+            if (any)
+            {
+                if (target is V12.Components.ComponentBase { AffectsUi: true })
+                    GameRoot.Instance?.MarkUiDirty();
+                GameRoot.Instance?.MarkRenderDirty();
+            }
+            return any;
         }
 
         private sealed class PreservedElement
