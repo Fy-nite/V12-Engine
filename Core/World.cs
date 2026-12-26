@@ -152,7 +152,13 @@ namespace V12.Core
             Lock.EnterWriteLock();
             try
             {
-                Root.Add(element);
+                // Adding an element that is still nested promotes it to a root;
+                // it must leave the old parent's children list first or it ends
+                // up in two places at once.
+                if (element.Parent != null)
+                    element.Parent.RemoveChild(element);
+                if (!Root.Contains(element))
+                    Root.Add(element);
                 IndexSubtree(element);
             }
             finally { Lock.ExitWriteLock(); }
