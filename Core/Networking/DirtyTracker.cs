@@ -60,13 +60,17 @@ namespace V12.Core.Networking
             public readonly long ParentId;
             public readonly Guid WorldId;
             public readonly string WorldName;
+            /// <summary>True when this create re-parents an element peers already
+            /// know (it cancelled a pending delete); false for a never-sent spawn.</summary>
+            public readonly bool IsReparent;
 
-            public PendingCreate(IWorldElement element, long parentId, World? world)
+            public PendingCreate(IWorldElement element, long parentId, World? world, bool isReparent = false)
             {
                 Element = element;
                 ParentId = parentId;
                 WorldId = world?.Id ?? Guid.Empty;
                 WorldName = world?.WorldName ?? "";
+                IsReparent = isReparent;
             }
         }
 
@@ -413,9 +417,11 @@ namespace V12.Core.Networking
                         if (ReferenceEquals(pc.Element, anc)) return;
 
                 // A prior pending delete of the same id is cancelled by this create.
-                _pendingDeletes.Remove(element.Id);
+                // That means the element already existed on peers, so this create
+                // is a reparent rather than a never-sent spawn.
+                bool isReparent = _pendingDeletes.Remove(element.Id);
 
-                _pendingCreates.Add(new PendingCreate(element, parentId, world));
+                _pendingCreates.Add(new PendingCreate(element, parentId, world, isReparent));
             }
         }
 
@@ -424,10 +430,16 @@ namespace V12.Core.Networking
             if (LocalOnlyComponent.IsExcludedFromSync(element)) return;
             lock (_deltaLock)
             {
-                // If the element's create is still pending, it has never been sent remotely —
-                // cancel the pending create instead of sending a bogus delete for it.
-                if (_pendingCreates.RemoveAll(p => ReferenceEquals(p.Element, element)) > 0)
-                    return;
+                // A pending fresh spawn was never sent remotely, so cancelling it
+                // needs no delete. A pending reparent describes an element peers
+                // already have; deleting it must remove that create and send a delete.
+                for (int i = _pendingCreates.Count - 1; i >= 0; i--)
+                {
+                    if (!ReferenceEquals(_pendingCreates[i].Element, element)) continue;
+                    bool isReparent = _pendingCreates[i].IsReparent;
+                    _pendingCreates.RemoveAt(i);
+                    if (!isReparent) return;
+                }
 
                 if (!_pendingDeletes.Contains(element.Id))
                     _pendingDeletes.Add(element.Id);
