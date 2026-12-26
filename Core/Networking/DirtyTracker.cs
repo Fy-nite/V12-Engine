@@ -60,6 +60,9 @@ namespace V12.Core.Networking
             public readonly long ParentId;
             public readonly Guid WorldId;
             public readonly string WorldName;
+            /// <summary>Owning world, kept so the delta can stamp the element's
+            /// double-precision global position using that world's bubble origin.</summary>
+            public readonly World? World;
             /// <summary>True when this create re-parents an element peers already
             /// know (it cancelled a pending delete); false for a never-sent spawn.</summary>
             public readonly bool IsReparent;
@@ -70,6 +73,7 @@ namespace V12.Core.Networking
                 ParentId = parentId;
                 WorldId = world?.Id ?? Guid.Empty;
                 WorldName = world?.WorldName ?? "";
+                World = world;
                 IsReparent = isReparent;
             }
         }
@@ -674,13 +678,30 @@ namespace V12.Core.Networking
                     {
                         var esDto = AncientCompressor.CompressElement(pc.Element);
                         if (esDto != null)
+                        {
+                            bool hasGlobal = false;
+                            double gx = 0, gy = 0, gz = 0;
+                            if (pc.World != null && pc.Element != null)
+                            {
+                                var worldPos = pc.Element.WorldTransform.Translation;
+                                gx = pc.World.Origin.X + worldPos.X;
+                                gy = pc.World.Origin.Y + worldPos.Y;
+                                gz = pc.World.Origin.Z + worldPos.Z;
+                                hasGlobal = true;
+                            }
+
                             dto.Creates.Add(new ElementCreateDTO
                             {
                                 ParentId = pc.ParentId,
                                 WorldId = pc.WorldId,
                                 WorldName = pc.WorldName,
+                                HasGlobalPosition = hasGlobal,
+                                GlobalX = gx,
+                                GlobalY = gy,
+                                GlobalZ = gz,
                                 Element = esDto
                             });
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -879,10 +900,22 @@ namespace V12.Core.Networking
                     // merely applied loops it back to the owner.
                     if (CanSendElement is not null && !CanSendElement(e)) continue;
 
+                    var world = FindTrackedWorldFor(e);
+                    bool hasGlobal = false;
+                    double gx = 0, gy = 0, gz = 0;
+                    if (world != null)
+                    {
+                        var worldPos = e.WorldTransform.Translation;
+                        gx = world.Origin.X + worldPos.X;
+                        gy = world.Origin.Y + worldPos.Y;
+                        gz = world.Origin.Z + worldPos.Z;
+                        hasGlobal = true;
+                    }
+
                     dto.Elements.Add(new ElementUpdateDTO
                     {
                         Id          = e.Id,
-                        WorldId     = GetWorldIdFor(e),
+                        WorldId     = world?.Id ?? Guid.Empty,
                         Uid         = e.Uid,
                         ParentId    = e.Parent?.Id ?? 0,
                         Name        = e.Name,
@@ -890,6 +923,10 @@ namespace V12.Core.Networking
                         Position    = e.LocalTransform.Position,
                         Rotation    = e.LocalTransform.Rotation,
                         Scale       = e.LocalTransform.Scale,
+                        HasGlobalPosition = hasGlobal,
+                        GlobalX     = gx,
+                        GlobalY     = gy,
+                        GlobalZ     = gz,
                         Timestamp   = DateTime.UtcNow
                     });
                 }

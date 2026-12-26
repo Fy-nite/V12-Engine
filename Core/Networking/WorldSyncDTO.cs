@@ -22,10 +22,10 @@ namespace V12.Core.Networking
     }
 
     /// <summary>
-    /// Floating-origin recentre delta. The host broadcasts the same local shift
-    /// it passed to <c>World.RebaseOrigin</c>; a client uses its own
-    /// <c>RebaseOrigin</c> for a request so the host can arbitrate one shared
-    /// bubble for every peer.
+    /// Floating-origin recentre delta. Kept for protocol compatibility; a world
+    /// whose peers keep independent bubbles does not broadcast reach peer
+    /// rebases, because element poses travel as double-precision global
+    /// positions and are converted into each receiver's own bubble.
     /// </summary>
     public class WorldOriginShiftDTO
     {
@@ -98,6 +98,17 @@ namespace V12.Core.Networking
         public Vector3 Position { get; set; }
         public Quaternion Rotation { get; set; }
         public Vector3 Scale { get; set; }
+        /// <summary>
+        /// True when <see cref="GlobalX"/>/<see cref="GlobalY"/>/<see cref="GlobalZ"/>
+        /// carry the sender's double-precision global position. Peers with
+        /// independent floating-origin bubbles convert from that global position
+        /// into their own frame; older or manually built DTOs leave this false
+        /// and fall back to the parent-local <see cref="Position"/>.
+        /// </summary>
+        public bool HasGlobalPosition { get; set; }
+        public double GlobalX { get; set; }
+        public double GlobalY { get; set; }
+        public double GlobalZ { get; set; }
         public DateTime Timestamp { get; set; }
     }
 
@@ -130,6 +141,16 @@ namespace V12.Core.Networking
         public Guid WorldId { get; set; }
         /// <summary>Name of the sender's world the element was added to (root creates only).</summary>
         public string? WorldName { get; set; }
+        /// <summary>
+        /// Double-precision global position of the created root element in the
+        /// sender's frame. A receiver with a different bubble origin converts it
+        /// into its own parent-local pose; false falls back to the legacy
+        /// sender-local <see cref="ElementSyncDTO.Position"/>.
+        /// </summary>
+        public bool HasGlobalPosition { get; set; }
+        public double GlobalX { get; set; }
+        public double GlobalY { get; set; }
+        public double GlobalZ { get; set; }
         /// <summary>Full element subtree (id, transform, components, children).</summary>
         public ElementSyncDTO? Element { get; set; }
     }

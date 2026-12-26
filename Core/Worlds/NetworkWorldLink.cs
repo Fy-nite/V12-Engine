@@ -27,8 +27,6 @@ namespace V12.Core
         private NetworkClient? _client;
         private bool _disposed;
         private bool _disconnected;
-        private bool _originRequestPending;
-        private Action<World, Vector3>? _originRebasedHandler;
 
         // Chunked join snapshot: "V12S" magic, chunk count, chunk index, then
         // compressed world bytes. Chunking is what lets the transport pace the
@@ -203,8 +201,6 @@ namespace V12.Core
             _host.OnClientConnected += OnClientConnected;
             _host.OnClientDisconnected += OnClientDisconnected;
             _host.VoiceReceived += OnHostVoiceReceived;
-            _originRebasedHandler = (_, shift) => BroadcastOriginShift(shift);
-            _session.World.OriginRebased += _originRebasedHandler;
             _host.OnStartFailed += ex =>
                 GameRoot.Log.Error(ex, "World host '{World}' failed to start", _session.World.WorldName);
             _ = _host.StartAsync();
@@ -611,101 +607,26 @@ namespace V12.Core
                 HandlePlayerProfile(message);
                 return;
             }
-
-            // A client asking the host to re-centre the shared floating-origin
-            // bubble (its local player crossed the threshold).
-            if (message.MessageType == MessageType.WorldOriginRequest)
-            {
-                long playerId = _host?.GetServerAssignedPlayerId(message) ?? 0;
-                if (playerId != 0)
-                    HandleOriginRequest(message);
-            }
-        }
-
-        private void BroadcastOriginShift(Vector3 shift)
-        {
-            if (!_isHost || _disposed || _host == null) return;
-            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
-                return;
-            if (shift.LengthSquared() < 1e-4f) return;
-
-            _session.Cables.SendData(new MessageDTO
-            {
-                Sender = new Uri("networkcables://worldhost"),
-                MessageType = MessageType.WorldOriginShift,
-                Message = AncientCompressor.Compress(new WorldOriginShiftDTO
-                {
-                    X = shift.X,
-                    Y = shift.Y,
-                    Z = shift.Z,
-                }),
-            });
-        }
-
-        private void HandleOriginRequest(MessageDTO message)
-        {
-            var dto = AncientCompressor.Decompress<WorldOriginShiftDTO>(message.Message);
-            if (dto == null) return;
-
-            var shift = new Vector3(dto.X, dto.Y, dto.Z);
-            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
-                return;
-            // A vertical shift would move the ground/player height; only the
-            // horizontal bubble recentre is meaningful here. Cap it to the order
-            // of the bubble scale so a bad client request cannot throw the world
-            // arbitrarily far.
-            float horizontal = shift.X * shift.X + shift.Z * shift.Z;
-            if (horizontal < 1f || horizontal > 4_000_000f)
-                return;
-
-            _session.World.RebaseOrigin(new Vector3(shift.X, 0f, shift.Z));
-        }
-
-        private void ApplyOriginShift(MessageDTO message)
-        {
-            var dto = AncientCompressor.Decompress<WorldOriginShiftDTO>(message.Message);
-            if (dto == null) return;
-
-            var shift = new Vector3(dto.X, dto.Y, dto.Z);
-            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
-                return;
-
-            _originRequestPending = false;
-            if (_session.World.RebaseOrigin(new Vector3(shift.X, 0f, shift.Z)))
-                GameRoot.Log?.Information(
-                    "World '{World}' applied host origin shift ({X:F1}, {Z:F1}); origin now ({OX:F1}, {OZ:F1}).",
-                    _session.World.WorldName, shift.X, shift.Z,
-                    _session.World.Origin.X, _session.World.Origin.Z);
         }
 
         /// <summary>
-        /// Client: ask the host to re-centre the shared floating-origin bubble by
-        /// <paramref name="shift"/> (the local player's horizontal position).
-        /// The host applies it and broadcasts the authoritative shift back; the
-        /// client's bubble component waits for that message instead of rebasing
-        /// on its own, so every peer stays in one coordinate frame.
+        /// Converts a sender's double-precision global position into this peer's
+        /// parent-local float pose. Each peer keeps its own bubble origin, so the
+        /// same element can sit at very different local coordinates on two peers
+        /// while describing the same global point.
         /// </summary>
-        public bool RequestOriginRebase(Vector3 shift)
+        private Vector3 GlobalToParentLocal(IWorldElement? parent, double globalX, double globalY, double globalZ)
         {
-            if (_isHost || _disposed || _originRequestPending) return false;
-            if (!float.IsFinite(shift.X) || !float.IsFinite(shift.Y) || !float.IsFinite(shift.Z))
-                return false;
-            float horizontal = shift.X * shift.X + shift.Z * shift.Z;
-            if (horizontal < 1f) return false;
+            var origin = _session.World.Origin;
+            var worldLocal = new Vector3(
+                (float)(globalX - origin.X),
+                (float)(globalY - origin.Y),
+                (float)(globalZ - origin.Z));
 
-            bool sent = SendToServer(new MessageDTO
-            {
-                Sender = new Uri("networkcables://client"),
-                MessageType = MessageType.WorldOriginRequest,
-                Message = AncientCompressor.Compress(new WorldOriginShiftDTO
-                {
-                    X = shift.X,
-                    Y = shift.Y,
-                    Z = shift.Z,
-                }),
-            });
-            if (sent) _originRequestPending = true;
-            return sent;
+            if (parent is { } p && Matrix4x4.Invert(p.WorldTransform, out var inverse))
+                return Vector3.Transform(worldLocal, inverse);
+
+            return worldLocal;
         }
 
         private void OnMessageReceived(MessageDTO message)
@@ -764,9 +685,6 @@ namespace V12.Core
                         break;
                     case MessageType.EntityAuthority:
                         ApplyEntityAuthority(message);
-                        break;
-                    case MessageType.WorldOriginShift:
-                        ApplyOriginShift(message);
                         break;
                     case MessageType.PlayerWelcome:
                         // The link is the only place that knows the server's
@@ -1162,6 +1080,10 @@ namespace V12.Core
                     Position = update.Position,
                     Rotation = update.Rotation,
                     Scale = update.Scale,
+                    HasGlobalPosition = update.HasGlobalPosition,
+                    GlobalX = update.GlobalX,
+                    GlobalY = update.GlobalY,
+                    GlobalZ = update.GlobalZ,
                     Timestamp = update.Timestamp,
                 });
             }
@@ -1203,7 +1125,9 @@ namespace V12.Core
                         element.Uid = update.Uid;
 
                     var transform = element.LocalTransform;
-                    transform.Position = update.Position;
+                    transform.Position = update.HasGlobalPosition
+                        ? GlobalToParentLocal(element.Parent, update.GlobalX, update.GlobalY, update.GlobalZ)
+                        : update.Position;
                     transform.Rotation = update.Rotation;
                     transform.Scale = update.Scale;
                     element.LocalTransform = transform;
@@ -1250,6 +1174,17 @@ namespace V12.Core
                     var element = AncientCompressor.DecompressElement(
                         create.Element, ResolveExistingElementForCreate);
                     if (element == null) continue;
+
+                    // A create's pose was authored in the sender's bubble frame.
+                    // Convert its double-precision global position into this
+                    // receiver's own bubble, relative to the parent it is about
+                    // to live under, before the element enters the tree.
+                    if (create.HasGlobalPosition)
+                    {
+                        var lt = element.LocalTransform;
+                        lt.Position = GlobalToParentLocal(parent, create.GlobalX, create.GlobalY, create.GlobalZ);
+                        element.LocalTransform = lt;
+                    }
 
                     if (parent != null)
                     {
@@ -1552,12 +1487,6 @@ namespace V12.Core
 
             _session.Cables.OnMessageReceived -= OnMessageReceived;
             _syncBridge.Dispose();
-
-            if (_originRebasedHandler != null)
-            {
-                _session.World.OriginRebased -= _originRebasedHandler;
-                _originRebasedHandler = null;
-            }
 
             if (_host != null)
             {
