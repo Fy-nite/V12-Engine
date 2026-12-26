@@ -899,11 +899,19 @@ namespace V12.Core
             // dirty tracker keeps handlers on elements that are no longer in the world.
             _session.Dirty.UntrackWorld(_session.World);
 
+            // Take preserved subtrees out of the old tree first so the teardown
+            // below only touches elements the snapshot discards.
             foreach (var preserved in localOnly)
             {
                 if (preserved.Element.Parent != null)
                     preserved.Element.Parent.RemoveChild(preserved.Element);
+                else
+                    _session.World.RemoveElement(preserved.Element);
             }
+
+            // Discarded old elements own components, physics bodies and sync
+            // values; tear them down before ReplaceFrom drops the tree.
+            _session.World.DetachAll();
 
             _session.World.ReplaceFrom(incoming);
 
