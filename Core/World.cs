@@ -275,6 +275,35 @@ namespace V12.Core
             finally { Lock.ExitReadLock(); }
         }
 
+        /// <summary>
+        /// Destroy an element and its subtree: run the <see cref="DetachAll"/>
+        /// component teardown on the subtree only, then remove it from its parent
+        /// or from this world's roots. Plain <see cref="RemoveElement"/> stays
+        /// non-destructive because reparenting uses it.
+        /// </summary>
+        public bool DestroyElement(IWorldElement element)
+        {
+            if (element == null) return false;
+
+            Lock.EnterReadLock();
+            try
+            {
+                if (!_elementsById.TryGetValue(element.Id, out var indexed) ||
+                    !ReferenceEquals(indexed, element))
+                    return false;
+            }
+            finally { Lock.ExitReadLock(); }
+
+            DetachRecursive(element);
+
+            if (element.Parent != null)
+                element.Parent.RemoveChild(element);
+            else
+                RemoveElement(element);
+
+            return true;
+        }
+
         /// <summary>Remove an element from the world and fire <see cref="ElementRemoved"/>.</summary>
         public void RemoveElement(IWorldElement element)
         {
