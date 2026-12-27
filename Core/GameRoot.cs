@@ -346,6 +346,71 @@ namespace V12.Core
         public IWorldElement? FindElementByUid(World world, Guid uid)
             => ReferenceResolver.FindElementByUid(world, uid);
 
+        /// <summary>
+        /// Snapshot of every open world session: canonical URI, name, live state,
+        /// physics mask and sync flags. A pure read for tools and game code.
+        /// </summary>
+        public IReadOnlyList<WorldInfo> ListWorlds() => WorldManager.ListWorlds();
+
+        /// <summary>
+        /// Resolve a world URI (<c>world://{id|name|@focused|@persistent}</c>, or the
+        /// <c>v12world://</c> alias) to a world. Pure read: never moves or reparents.
+        /// </summary>
+        public bool TryResolveWorldUri(string uri, out World? world)
+            => WorldManager.TryResolveWorldUri(uri, out world);
+
+        /// <summary>
+        /// Resolve a world URI with an optional entity / component / property
+        /// segment. Returns the element with its owning world; never reparents
+        /// implicitly. Use <see cref="TransferElement"/> for an explicit move.
+        /// </summary>
+        public bool TryResolveUri(string uri, out WorldResolution resolution)
+            => WorldManager.TryResolveUri(uri, out resolution);
+
+        /// <summary>
+        /// Explicit cross-world move: take <paramref name="element"/> out of its
+        /// owning world (untracks it and drops it from the old world's index) and
+        /// add it to <paramref name="targetWorld"/>, optionally under a parent in
+        /// that world. Component instances are preserved. Requires the element and
+        /// the target (and parent, when given) to be known to this root.
+        /// </summary>
+        public bool TransferElement(IWorldElement element, World targetWorld, IWorldElement? parent = null)
+        {
+            if (element == null || targetWorld == null) return false;
+            if (parent != null && !ReferenceEquals(FindOwningWorld(parent), targetWorld)) return false;
+
+            var source = FindOwningWorld(element);
+            if (source != null && ReferenceEquals(source, targetWorld))
+            {
+                if (parent != null)
+                {
+                    if (!ReferenceEquals(element.Parent, parent))
+                        parent.AddChild(element);
+                }
+                else if (element.Parent != null)
+                {
+                    // Same world, no parent: promote the nested element to a root.
+                    targetWorld.AddElement(element);
+                }
+                return true;
+            }
+
+            if (source != null)
+            {
+                if (element.Parent != null)
+                    element.Parent.RemoveChild(element);
+                else
+                    source.RemoveElement(element);
+            }
+
+            if (parent != null)
+                parent.AddChild(element);
+            else
+                targetWorld.AddElement(element);
+
+            return ReferenceEquals(FindOwningWorld(element), targetWorld);
+        }
+
         /// <summary>Find all elements matching a predicate across all active worlds (recursive).</summary>
         public List<IWorldElement> FindElements(Func<IWorldElement, bool> predicate)
         {
@@ -398,16 +463,39 @@ namespace V12.Core
         /// registry lookup in <c>Element.AddComponent</c> alone left runtime
         /// components unreplicated in session mode.
         /// </summary>
+        /// <summary>
+        /// Whether the legacy process-wide DirtyTracker should observe this
+        /// element's components: never for local-only subtrees, and never for a
+        /// world session that opted out of replication (<c>SyncEnabled=false</c>).
+        /// Detached elements stay eligible so composing a tree before attaching it
+        /// behaves as before.
+        /// </summary>
+        internal bool AllowsLegacySyncTracking(IWorldElement element)
+        {
+            if (element == null) return false;
+            if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(element)) return false;
+            var world = FindOwningWorld(element);
+            if (world == null) return true;
+            var session = FindWorldSession(world);
+            return session is null || session.SyncEnabled;
+        }
+
         internal void TrackComponentForSessions(IWorldElement owner, IComponent component)
         {
             try
             {
-                var world = GetWorldForElement(owner);
+                // Strict ownership: a detached element belongs to no world and
+                // must not be tracked into whichever world happens to be focused.
+                var world = FindOwningWorld(owner);
                 if (world == null) return;
+                // Local-only subtrees never replicate, not even components added
+                // after the subtree was attached.
+                if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(owner)) return;
                 foreach (var session in WorldManager.Sessions)
                 {
                     if (!ReferenceEquals(session.World, world)) continue;
                     if (session.Authority == WorldAuthority.Remote) continue;
+                    if (!session.SyncEnabled) continue;
                     session.Dirty.TrackComponent(component, owner);
                 }
             }
@@ -422,13 +510,15 @@ namespace V12.Core
         {
             try
             {
-                var world = GetWorldForElement(owner);
+                var world = FindOwningWorld(owner);
                 if (world == null) return;
                 foreach (var session in WorldManager.Sessions)
                 {
                     if (!ReferenceEquals(session.World, world)) continue;
                     if (session.Authority == WorldAuthority.Remote) continue;
                     session.Dirty.UntrackComponent(component);
+                    if (!session.SyncEnabled) continue;
+                    if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(owner)) continue;
                     session.Dirty.NotifyComponentRemoved(owner, component);
                 }
             }
@@ -2224,12 +2314,15 @@ namespace V12.Core
                 IsAuthority = isHost
             };
 
-            // Track every hydrated local/hosted session. Focus changes must not
-            // untrack a world; hidden worlds keep their replication.
+            // Track every hydrated local/hosted session that opted into
+            // replication. Focus changes must not untrack a world; hidden worlds
+            // keep their replication. A local-only session (SyncEnabled=false)
+            // never enters the global tracker, so nothing in it travels here.
             foreach (var session in WorldManager.Sessions)
             {
                 if (!session.Applied.Hydrated) continue;
                 if (session.Authority == WorldAuthority.Remote) continue;
+                if (!session.SyncEnabled) continue;
                 dirtyTracker.TrackWorld(session.World);
             }
 
@@ -2409,7 +2502,8 @@ namespace V12.Core
                     fixedDeltaTime,
                     session?.Authorities,
                     session?.LocalPlayerId ?? 0L,
-                    isHost: session is null || session.Authority != WorldAuthority.Remote);
+                    isHost: session is null || session.Authority != WorldAuthority.Remote,
+                    isReplicationSuppressed: session is null ? null : session.IsReplicationSuppressed);
             }
 
             // Replicated worlds are not in the simulated set, so their components
@@ -2421,7 +2515,8 @@ namespace V12.Core
             foreach (var world in _replicaWorlds)
             {
                 if (WorldManager.FindSession(world) is not { } session) continue;
-                world.Update(fixedDeltaTime, session.Authorities, session.LocalPlayerId, isHost: false);
+                world.Update(fixedDeltaTime, session.Authorities, session.LocalPlayerId, isHost: false,
+                    isReplicationSuppressed: session.IsReplicationSuppressed);
             }
 
             // Session-owned channels are independent of the legacy process-wide

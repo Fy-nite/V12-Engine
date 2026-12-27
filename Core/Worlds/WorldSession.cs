@@ -157,6 +157,76 @@ namespace V12.Core
         public long AuthorityEpoch { get; internal set; } = 1;
         public bool IsPersistent { get; }
 
+        /// <summary>
+        /// Physics collision mask for this session's world: a bitmask where two
+        /// bodies interact only when their masks overlap. <see cref="WorldManager"/>
+        /// assigns each opening session its own unique bit; games may overwrite it.
+        /// 0 means "interacts with everything" (~0u), matching the legacy default
+        /// of bodies created without an explicit mask.
+        /// </summary>
+        public uint PhysicsMask { get; set; } = ~0u;
+
+        /// <summary>
+        /// Whether this session takes part in network replication. A session with
+        /// <c>SyncEnabled = false</c> contributes nothing to the legacy global
+        /// tracker and should not be given a link; it exists for local-only worlds
+        /// (overlays, previews) that share a root with synced worlds. Session-owned
+        /// trackers only ever see the session they belong to, so leaving a session
+        /// unlinked is already enough for the per-session path.
+        /// </summary>
+        public bool SyncEnabled { get; set; } = true;
+
+        private readonly HashSet<IWorldElement> _replicationSuppressed = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<string> _suppressedElementKeys = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// True when this element's replication is suppressed for this session:
+        /// its pose is not sent, its <c>[Sync]</c> fields are not polled and its
+        /// SyncValues are not flushed. Used for a local avatar that entered a
+        /// private zone and must stop being sent to peers until it comes back.
+        /// </summary>
+        public bool IsReplicationSuppressed(IWorldElement element)
+            => element != null && _replicationSuppressed.Contains(element);
+
+        /// <summary>Stop sending this element's replication from this peer.</summary>
+        public void SuppressReplication(IWorldElement element)
+        {
+            if (element == null) return;
+            _replicationSuppressed.Add(element);
+            if (element.Uid != Guid.Empty) _suppressedElementKeys.Add(element.Uid.ToString("N"));
+            _suppressedElementKeys.Add(element.Id.ToString());
+        }
+
+        /// <summary>Resume sending this element's replication from this peer.</summary>
+        public void ClearReplicationSuppression(IWorldElement element)
+        {
+            if (element == null) return;
+            _replicationSuppressed.Remove(element);
+            if (element.Uid != Guid.Empty) _suppressedElementKeys.Remove(element.Uid.ToString("N"));
+            _suppressedElementKeys.Remove(element.Id.ToString());
+        }
+
+        /// <summary>Drop every replication suppression (for example when the session closes).</summary>
+        public void ClearAllReplicationSuppression()
+        {
+            _replicationSuppressed.Clear();
+            _suppressedElementKeys.Clear();
+        }
+
+        /// <summary>SyncValue channel filter: true when the element segment of a scoped key is suppressed.</summary>
+        internal bool IsElementKeySuppressed(string elementKey) => _suppressedElementKeys.Contains(elementKey);
+
+        /// <summary>Raised from <see cref="Reconcile"/> when the derived state changed.</summary>
+        public event Action<WorldSession, WorldSessionState>? StateChanged;
+
+        /// <summary>Keep the descriptor's cached name in step with <see cref="World.WorldName"/>.</summary>
+        internal void RenameDescriptor(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            if (string.Equals(Descriptor.Name, name, StringComparison.Ordinal)) return;
+            Descriptor = Descriptor with { Name = name };
+        }
+
         /// <summary>Who simulates this world.</summary>
         public WorldAuthority Authority
         {
@@ -339,6 +409,7 @@ namespace V12.Core
             IsPersistent = isPersistent;
 
             Sync = new SyncChannel(world);
+            Sync.IsElementSuppressedKey = IsElementKeySuppressed;
             Cables = new NetworkCables();
             Dirty = new DirtyTracker(Cables, $"networkcables://world/{world.Id:N}")
             {
@@ -346,8 +417,9 @@ namespace V12.Core
                 Sync = Sync,
                 HasConnectedPeer = () => _link?.IsConnected == true,
                 // A client may only report the pose of elements it simulates;
-                // the host relays those to everyone else.
-                CanSendElement = IsSimulatedLocally,
+                // the host relays those to everyone else. A locally suppressed
+                // element (entered a private zone) is never reported by any peer.
+                CanSendElement = element => IsSimulatedLocally(element) && !IsReplicationSuppressed(element),
                 // Capturing dirty state at the full fixed-step rate floods the
                 // wire with tiny unreliable packets (one per element per step).
                 // Coalesce to a configurable rate; V12_NET_DIRTY_HZ tunes it for
@@ -413,15 +485,27 @@ namespace V12.Core
                 _linkHydrated = true;
             }
 
+            var previous = Applied;
             Applied = next;
             Validate(next);
+            if (previous != next)
+                StateChanged?.Invoke(this, next);
         }
 
         /// <summary>Refresh and flush this session's value channel when it has a sender.</summary>
         public void PumpSync()
         {
             if (Sync.HasSender)
+            {
                 Sync.Pump();
+                return;
+            }
+
+            // A session that opted out of replication never gets a sender, but its
+            // values must still leave the process-wide default registry so the
+            // legacy bridge cannot flush them. Rescan only after tree changes.
+            if (!SyncEnabled)
+                Sync.RefreshIfPending();
         }
 
         /// <summary>Pump component/element replication and the value channel for this session.</summary>

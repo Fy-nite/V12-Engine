@@ -19,6 +19,14 @@ namespace V12.Core.Interfaces.Physics
 
         IPhysicsBody CreateBody(in PhysicsBodyDesc desc);
         void DestroyBody(IPhysicsBody body);
+
+        /// <summary>
+        /// Change the collision mask of a live body. Metadata-only: no body or
+        /// shape is recreated, so a mask swap does not disturb the simulation
+        /// state. Backends without filtering ignore it.
+        /// </summary>
+        void SetCollisionMask(IPhysicsBody body, uint mask) { }
+
         bool Raycast(in Ray ray, out RaycastHit hit);
 
         /// <summary>
@@ -33,6 +41,14 @@ namespace V12.Core.Interfaces.Physics
         /// </summary>
         bool Raycast(in Ray ray, IPhysicsBody? ignore, out RaycastHit hit)
             => Raycast(ray, out hit);
+
+        /// <summary>
+        /// Cast a ray that only sees colliders whose <see cref="IPhysicsBody.CollisionMask"/>
+        /// overlaps <paramref name="mask"/>. A backend that cannot filter falls
+        /// back to the unmasked overload.
+        /// </summary>
+        bool Raycast(in Ray ray, IPhysicsBody? ignore, uint mask, out RaycastHit hit)
+            => Raycast(ray, ignore, out hit);
 
         /// <summary>
         /// Advance the simulation by <paramref name="deltaTime"/>. The engine's

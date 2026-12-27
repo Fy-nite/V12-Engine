@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using V12.Core.Core.Interfaces;
 using V12.Core.Networking;
 
 namespace V12.Core
@@ -19,6 +20,18 @@ namespace V12.Core
             new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<Guid, WorldSession> _byId = new();
         private WorldSession? _focused;
+
+        /// <summary>Raised after a session is created for a world (including the persistent world).</summary>
+        public event Action<WorldSession>? WorldOpened;
+
+        /// <summary>Raised after a session is removed from the manager (closed or dropped from Worlds).</summary>
+        public event Action<WorldSession>? WorldClosed;
+
+        /// <summary>Raised after a world's name changed: (session, oldName, newName).</summary>
+        public event Action<WorldSession, string, string>? WorldRenamed;
+
+        /// <summary>Raised after focus moved to another session, or to null.</summary>
+        public event Action<WorldSession?>? FocusChanged;
 
         public WorldManager(GameRoot root)
         {
@@ -104,11 +117,132 @@ namespace V12.Core
             };
 
             var session = new WorldSession(world, descriptor, authority, hiddenPolicy, isPersistent);
+            session.PhysicsMask = AllocatePhysicsMask();
             _sessions.Add(session);
             _byWorld[world] = session;
             _byId[session.Descriptor.WorldId] = session;
+            world.NameChanged += OnWorldNameChanged;
             session.Reconcile();
+            WorldOpened?.Invoke(session);
             return session;
+        }
+
+        /// <summary>
+        /// Give an opening session a mask bit no other open session uses, so a
+        /// body in one world never collides with another world's geometry unless
+        /// the game asks for it. Past 32 open worlds the mask falls back to
+        /// unrestricted and a warning names the world.
+        /// </summary>
+        private uint AllocatePhysicsMask()
+        {
+            uint used = 0;
+            foreach (var existing in _sessions)
+                used |= existing.PhysicsMask;
+
+            for (int bit = 0; bit < 32; bit++)
+            {
+                uint candidate = 1u << bit;
+                if ((used & candidate) == 0)
+                    return candidate;
+            }
+
+            GameRoot.Log?.Warning(
+                "[WorldManager] More than 32 worlds are open; the next session uses an unrestricted physics mask.");
+            return ~0u;
+        }
+
+        private void OnWorldNameChanged(World world, string oldName, string newName)
+        {
+            if (!_byWorld.TryGetValue(world, out var session)) return;
+            session.RenameDescriptor(newName);
+            WorldRenamed?.Invoke(session, oldName, newName);
+        }
+
+        /// <summary>Every open session as a flat snapshot for debugging and tools.</summary>
+        public IReadOnlyList<WorldInfo> ListWorlds()
+        {
+            var sessions = Sessions;
+            var list = new List<WorldInfo>(sessions.Count);
+            foreach (var session in sessions)
+            {
+                var world = session.World;
+                list.Add(new WorldInfo(
+                    Uri: WorldUri.ForWorld(world),
+                    NameUri: WorldUri.ForWorldName(world.WorldName),
+                    WorldId: world.Id,
+                    Name: world.WorldName,
+                    Authority: session.Authority,
+                    Source: session.Descriptor.Source,
+                    Visible: session.Applied.Visible,
+                    Simulated: session.Applied.Simulated,
+                    Subscribed: session.Applied.Subscribed,
+                    Hydrated: session.Applied.Hydrated,
+                    IsFocused: ReferenceEquals(_focused, session),
+                    IsPinned: session.Pinned,
+                    IsPersistent: session.IsPersistent,
+                    PhysicsMask: session.PhysicsMask,
+                    SyncEnabled: session.SyncEnabled,
+                    HasLink: session.Link != null,
+                    ElementCount: world.Root.Count,
+                    EffectivePolicy: session.Applied.EffectivePolicy));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Resolve a world URI to a world. Pure read: never mutates, indexes or
+        /// tracks. Accepts <c>world://</c> and <c>v12world://</c>; the key may be
+        /// a world id, a world name (first match) or <c>@focused</c> /
+        /// <c>@persistent</c>.
+        /// </summary>
+        public bool TryResolveWorldUri(string uri, out World? world)
+        {
+            world = null;
+            if (!WorldUri.TryParse(uri, out var parsed)) return false;
+            world = ResolveWorld(parsed);
+            return world != null;
+        }
+
+        /// <summary>
+        /// Resolve a world URI, optionally with an element segment. Pure read:
+        /// returns the element with its owning world and never reparents, moves
+        /// or re-indexes it; use <c>GameRoot.TransferElement</c> for an explicit
+        /// cross-world move.
+        /// </summary>
+        public bool TryResolveUri(string uri, out WorldResolution resolution)
+        {
+            resolution = null!;
+            if (!WorldUri.TryParse(uri, out var parsed)) return false;
+
+            var world = ResolveWorld(parsed);
+            if (world == null) return false;
+
+            IWorldElement? element = null;
+            if (parsed.ElementKey != null)
+            {
+                element = ResolveElement(world, parsed);
+                if (element == null) return false;
+            }
+
+            resolution = new WorldResolution(parsed, world, element);
+            return true;
+        }
+
+        private World? ResolveWorld(WorldUri uri)
+        {
+            if (uri.IsFocusedAlias) return _focused?.World;
+            if (uri.IsPersistentAlias) return _root.PersistentWorld;
+            if (uri.WorldId is Guid id) return FindSession(id)?.World;
+            return FindSession(uri.WorldKey)?.World;
+        }
+
+        private static IWorldElement? ResolveElement(World world, WorldUri uri)
+        {
+            if (uri.ElementUid is Guid uid)
+                return V12.Core.References.ReferenceResolver.FindElementByUid(world, uid);
+            if (uri.ElementId is long id)
+                return world.FindElementById(id);
+            return null;
         }
 
         public WorldSession? FindSession(World? world)
@@ -197,13 +331,18 @@ namespace V12.Core
 
                 // A world focused after networking was set up still needs to be
                 // tracked. Do not untrack the previous world: hidden worlds keep
-                // their subscriptions and replication.
-                var tracker = _root.Registry.Get<DirtyTracker>("DirtyTracker");
-                tracker?.TrackWorld(_focused.World);
+                // their subscriptions and replication. The legacy global tracker
+                // only sees sessions that opted into replication.
+                if (_focused.SyncEnabled)
+                {
+                    var tracker = _root.Registry.Get<DirtyTracker>("DirtyTracker");
+                    tracker?.TrackWorld(_focused.World);
+                }
             }
 
             ReconcileAll();
             _root.MarkRenderDirty();
+            FocusChanged?.Invoke(_focused);
             return true;
         }
 
@@ -255,6 +394,8 @@ namespace V12.Core
             _sessions.Remove(session);
             _byWorld.Remove(session.World);
             _byId.Remove(session.Descriptor.WorldId);
+            session.World.NameChanged -= OnWorldNameChanged;
+            session.ClearAllReplicationSuppression();
             _root.Worlds.Remove(session.World);
 
             var tracker = _root.Registry.Get<DirtyTracker>("DirtyTracker");
@@ -272,6 +413,9 @@ namespace V12.Core
 
             ReconcileAll();
             _root.MarkRenderDirty();
+            WorldClosed?.Invoke(session);
+            if (wasFocused)
+                FocusChanged?.Invoke(_focused);
 
             return options.Mode == WorldCloseMode.Leave
                 ? WorldCloseResult.Left
@@ -296,13 +440,16 @@ namespace V12.Core
                 if (session.IsPersistent) continue;
                 if (_root.Worlds.Contains(session.World)) continue;
 
-                if (ReferenceEquals(_focused, session) || session.IsFocused)
+                bool wasFocused = ReferenceEquals(_focused, session) || session.IsFocused;
+                if (wasFocused)
                     _focused = null;
                 session.IsFocused = false;
 
                 _sessions.Remove(session);
                 _byWorld.Remove(session.World);
                 _byId.Remove(session.Descriptor.WorldId);
+                session.World.NameChanged -= OnWorldNameChanged;
+                session.ClearAllReplicationSuppression();
                 _root.Registry.Get<DirtyTracker>("DirtyTracker")?.UntrackWorld(session.World);
                 session.Dirty.UntrackWorld(session.World);
                 if (session.Link is IDisposable link)
@@ -312,6 +459,9 @@ namespace V12.Core
                 // Same teardown as Close: a world removed from GameRoot.Worlds
                 // directly still has live components and backend bodies.
                 session.World.DetachAll();
+                WorldClosed?.Invoke(session);
+                if (wasFocused)
+                    FocusChanged?.Invoke(_focused);
             }
         }
     }

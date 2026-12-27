@@ -384,27 +384,25 @@ namespace V12.Core.Binding
         }
 
         /// <summary>
-        /// Parses a binding URI: world://{worldId}/entity/{elementId}/component/{componentId}/property/{propertyName}
+        /// Parses a binding URI: world://{worldId}/entity/{elementId}/component/{componentId}/property/{propertyName}.
+        /// Shares the grammar with <see cref="WorldUri"/> (<c>v12world://</c> alias included).
         /// </summary>
         private static (string worldId, long elementId, long componentId, string propertyName) ParseUri(string uri)
         {
             // world://World/entity/42/component/8/property/Position
-            var withoutScheme = uri.Replace("world://", "").Replace("World://", "");
-            var parts = withoutScheme.Split('/');
-            // parts: [worldId, "entity", elementId, "component", componentId, "property", propertyName]
-
-            if (parts.Length < 7)
+            if (!WorldUri.TryParse(uri, out var parsed) ||
+                parsed.ElementKey == null || parsed.ComponentKey == null || parsed.PropertyName == null)
+            {
                 throw new ArgumentException(
                     $"Invalid binding URI: '{uri}'. Expected format: world://{{worldId}}/entity/{{id}}/component/{{id}}/property/{{name}}");
+            }
 
-            var worldId = parts[0];
-            if (!long.TryParse(parts[2], out var elementId))
-                throw new ArgumentException($"Invalid element ID in URI: '{parts[2]}'");
-            if (!long.TryParse(parts[4], out var componentId))
-                throw new ArgumentException($"Invalid component ID in URI: '{parts[4]}'");
-            var propertyName = parts[6];
+            if (!long.TryParse(parsed.ElementKey, out var elementId))
+                throw new ArgumentException($"Invalid element ID in URI: '{parsed.ElementKey}'");
+            if (!long.TryParse(parsed.ComponentKey, out var componentId))
+                throw new ArgumentException($"Invalid component ID in URI: '{parsed.ComponentKey}'");
 
-            return (worldId, elementId, componentId, propertyName);
+            return (parsed.WorldKey, elementId, componentId, parsed.PropertyName);
         }
 
         /// <summary>

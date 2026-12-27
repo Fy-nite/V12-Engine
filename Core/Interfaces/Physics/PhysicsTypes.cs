@@ -79,6 +79,15 @@ namespace V12.Core.Interfaces.Physics
         /// </summary>
         public float GroundProbeDistance;
 
+        /// <summary>
+        /// Collision filter bitmask. Two colliders interact only when their masks
+        /// overlap (<c>(a &amp; b) != 0</c>). 0 means unrestricted (<c>~0u</c>), the
+        /// behaviour every raw backend caller had before world masks existed.
+        /// World elements normally inherit their session's physics mask unless
+        /// <c>PhysicsBodyComponent.CollisionMask</c> overrides it.
+        /// </summary>
+        public uint CollisionMask;
+
         /// <summary>True for every type except <see cref="PhysicsBodyType.Dynamic"/>.</summary>
         public bool IsKinematic => Type != PhysicsBodyType.Dynamic;
         public bool IsCharacterController => Type == PhysicsBodyType.Character;

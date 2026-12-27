@@ -46,7 +46,38 @@ namespace V12.Core
 
         /// <summary>Binding context for this world. Lazily created by <see cref="Bind.Current"/>.</summary>
         public BindingContext? Bindings { get; set; }
-        public string WorldName { get; set; }
+
+        private string _worldName = "DefaultWorld";
+
+        /// <summary>
+        /// Human-readable world name. Also the segment used by name-form
+        /// <see cref="WorldUri"/>s (<c>world://{name}</c>), so a rename changes what
+        /// those resolve to; id-form URIs are unaffected. Empty or whitespace names
+        /// are rejected (the old name is kept) and every accepted rename raises
+        /// <see cref="NameChanged"/>.
+        /// </summary>
+        public string WorldName
+        {
+            get => _worldName;
+            set
+            {
+                string next = value?.Trim() ?? "";
+                if (next.Length == 0)
+                {
+                    GameRoot.Log?.Warning("Ignoring rename of world '{Old}' to an empty name.", _worldName);
+                    return;
+                }
+                if (string.Equals(_worldName, next, StringComparison.Ordinal)) return;
+
+                string previous = _worldName;
+                _worldName = next;
+                NameChanged?.Invoke(this, previous, next);
+            }
+        }
+
+        /// <summary>Raised after <see cref="WorldName"/> changed: (world, oldName, newName).</summary>
+        public event Action<World, string, string>? NameChanged;
+
         internal Dictionary<long, IWorldElement> _elementsById = new();
 
         /// <summary>Default spawn position when the Player enters this world.</summary>
@@ -100,14 +131,14 @@ namespace V12.Core
         /// <summary>Raised on the calling thread when an element is removed via <see cref="RemoveElement"/>.</summary>
         public event Action<IWorldElement>? ElementRemoved;
 
-        public World() { 
-            WorldName = "DefaultWorld";
+        public World() {
             Root = new List<IWorldElement>();
         }
 
         public World(string Name)
         {
-            WorldName = Name;
+            if (!string.IsNullOrWhiteSpace(Name))
+                _worldName = Name.Trim();
             Root = new List<IWorldElement>();
         }
         public IWorldElement? FindElementWithComponent<T>()
@@ -149,6 +180,19 @@ namespace V12.Core
         }
         public void AddElement(IWorldElement element)
         {
+            // Cross-world ownership is refused here too: an implicit move would
+            // silently pull the element out of its old world (or double-root it).
+            // Moving between worlds is the explicit GameRoot.TransferElement path.
+            if (element != null &&
+                GameRoot.Instance?.FindOwningWorld(element) is { } owner &&
+                !ReferenceEquals(owner, this))
+            {
+                GameRoot.Log?.Warning(
+                    "Refusing to add '{Element}' to world '{To}': it belongs to '{From}'. Use GameRoot.TransferElement for cross-world moves.",
+                    element.Name, WorldName, owner.WorldName);
+                return;
+            }
+
             Lock.EnterWriteLock();
             try
             {
@@ -462,7 +506,8 @@ namespace V12.Core
             float deltaTime,
             EntityAuthorityStore? authorities,
             long localPlayerId,
-            bool isHost)
+            bool isHost,
+            Func<IWorldElement, bool>? isReplicationSuppressed = null)
         {
             using var _zone = V12Profiler.BeginZone("World.Update", V12Profiler.Colors.World);
             if (!TickingEnabled) return;
@@ -477,7 +522,7 @@ namespace V12.Core
             {
                 foreach (var element in Root.ToArray())
                 {
-                    UpdateElementRecursive(element, deltaTime, authorities, localPlayerId, isHost);
+                    UpdateElementRecursive(element, deltaTime, authorities, localPlayerId, isHost, isReplicationSuppressed);
                 }
             }
             finally { Lock.ExitReadLock(); }
@@ -541,7 +586,8 @@ namespace V12.Core
             float deltaTime,
             EntityAuthorityStore? authorities,
             long localPlayerId,
-            bool isHost)
+            bool isHost,
+            Func<IWorldElement, bool>? isReplicationSuppressed)
         {
             try
             {
@@ -557,8 +603,11 @@ namespace V12.Core
                     if (ticks) component.Update(deltaTime);
 
                     // Publishing [Sync] fields follows the same rule as ticking:
-                    // only the peer that simulates the element writes state.
-                    if (simulatedHere && component is ISyncValueProvider provider)
+                    // only the peer that simulates the element writes state. A
+                    // locally suppressed element (entered a private zone) stops
+                    // publishing until the suppression is cleared.
+                    if (simulatedHere && component is ISyncValueProvider provider &&
+                        (isReplicationSuppressed == null || !isReplicationSuppressed(element)))
                         provider.PollSyncValues();
                 }
             }
@@ -569,7 +618,7 @@ namespace V12.Core
 
             foreach (var child in element.Children.ToArray())
             {
-                UpdateElementRecursive(child, deltaTime, authorities, localPlayerId, isHost);
+                UpdateElementRecursive(child, deltaTime, authorities, localPlayerId, isHost, isReplicationSuppressed);
             }
         }
     }

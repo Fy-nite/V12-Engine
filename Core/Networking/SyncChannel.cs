@@ -44,6 +44,14 @@ namespace V12.Core.Networking
 
         public bool HasSender => SendBytes != null;
 
+        /// <summary>
+        /// Optional filter consulted while flushing: given the element segment of a
+        /// scoped key (Uid "N" or element id), return true to hold that value back.
+        /// <see cref="WorldSession"/> wires this to its local replication
+        /// suppression set so a suppressed avatar's SyncValues stop travelling too.
+        /// </summary>
+        public Func<string, bool>? IsElementSuppressedKey { get; set; }
+
         private ushort _writerId = NewWriterId();
 
         /// <summary>
@@ -141,12 +149,19 @@ namespace V12.Core.Networking
             ThrowIfDisposed();
             RefreshIfDue();
 
-            var dirty = Registry.DirtyValues().ToList();
-            if (dirty.Count == 0) return;
+            var dirtyAll = Registry.DirtyValues().ToList();
+            if (dirtyAll.Count == 0) return;
 
             // No transport yet: keep the dirty values so the first real sender
             // does not silently lose the initial snapshot.
             if (SendBytes == null) return;
+
+            // Locally suppressed elements (entered a private zone) hold their
+            // values back; they stay dirty so leaving the zone resumes sending.
+            var dirty = IsElementSuppressedKey == null
+                ? dirtyAll
+                : dirtyAll.Where(value => !IsValueSuppressed(value)).ToList();
+            if (dirty.Count == 0) return;
 
             // Stamp our identity before serializing. Values registered outside a
             // world (the process-wide legacy registry) never pass through
@@ -188,6 +203,18 @@ namespace V12.Core.Networking
         {
             ThrowIfDisposed();
             FlushDirty();
+        }
+
+        /// <summary>
+        /// Rescan only when the world tree changed since the last scan. Lets a
+        /// session with no sender (for example a local-only world with
+        /// <c>SyncEnabled=false</c>) still claim its values out of the process-wide
+        /// default registry without rescanning every tick.
+        /// </summary>
+        public void RefreshIfPending()
+        {
+            if (_disposed) return;
+            if (_refreshPending) Refresh();
         }
 
         /// <summary>
@@ -254,9 +281,32 @@ namespace V12.Core.Networking
             return key;
         }
 
+        /// <summary>
+        /// True when a scoped key belongs to an element the session is holding
+        /// back. Keys are <c>world/{worldId}/element/{elementKey}/component/...</c>.
+        /// </summary>
+        private bool IsValueSuppressed(ISyncValue value)
+        {
+            var filter = IsElementSuppressedKey;
+            if (filter == null) return false;
+            string key = value.Key;
+            if (string.IsNullOrEmpty(key)) return false;
+
+            var parts = key.Split('/');
+            return parts.Length > 3 &&
+                   parts[0] == "world" &&
+                   parts[2] == "element" &&
+                   filter(parts[3]);
+        }
+
         private void RegisterElement(IWorldElement element, HashSet<string> seen)
         {
             if (element == null) return;
+
+            // Local-only subtrees (player rigs authored per peer, local helpers)
+            // never replicate, so their SyncValues must not register on a session
+            // channel either; otherwise they would still flush over the wire.
+            if (V12.Components.LocalOnlyComponent.IsExcludedFromSync(element)) return;
 
             foreach (var component in element.Components)
             {
@@ -290,6 +340,13 @@ namespace V12.Core.Networking
                 var wrapped = World == null ? value : new ScopedSyncValue(value, key);
                 _registered[key] = new Registration(value, wrapped);
                 Registry.Register(wrapped);
+
+                // A value claimed by a session channel belongs to that session now.
+                // Leaving the constructor-time entry in the process-wide registry
+                // would let the legacy SyncManager.Default bridge ship it unscoped
+                // as well, bypassing world/session scoping and opt-out.
+                if (World != null && !ReferenceEquals(Registry, SyncRegistry.Default))
+                    SyncRegistry.Default.Unregister(value);
             }
         }
 

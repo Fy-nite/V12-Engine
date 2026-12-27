@@ -22,6 +22,13 @@ namespace V12.Core.Interfaces.Physics
         /// <summary>When true the backend should keep the body upright and ignore angular motion.</summary>
         bool LockRotation { get; set; }
 
+        /// <summary>
+        /// Collision filter bitmask currently applied to this body. 0 means
+        /// unrestricted (~0u). Backends that support filtering store the effective
+        /// mask here; the default reports 0 and ignores writes.
+        /// </summary>
+        uint CollisionMask { get => 0u; set { } }
+
         /// <summary>Body mass in kilograms. Runtime staging can change this.</summary>
         float Mass { get => 1f; set { } }
 

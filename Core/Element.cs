@@ -425,7 +425,11 @@ namespace V12.Core
                 // peers via the batched path (safe for non-serializable components).
                 // The raw network MarkDirty extension BSON-serialises the whole
                 // component and throws on delegate-bearing types (e.g. UIButton).
-                var tracker = GameRoot.Instance?.Registry.Get<DirtyTracker>("DirtyTracker");
+                // Local-only subtrees never replicate, so a component added to one
+                // after attach must not be tracked either.
+                var tracker = GameRoot.Instance?.AllowsLegacySyncTracking(this) == true
+                    ? GameRoot.Instance.Registry.Get<DirtyTracker>("DirtyTracker")
+                    : null;
                 tracker?.TrackComponent(component, this);
 
                 // Session replication uses a per-session DirtyTracker that is
@@ -453,7 +457,9 @@ namespace V12.Core
                 Components.Remove(component);
             }
             finally { world?.Lock.ExitWriteLock(); }
-            var tracker = GameRoot.Instance?.Registry.Get<DirtyTracker>("DirtyTracker");
+            var tracker = GameRoot.Instance?.AllowsLegacySyncTracking(this) == true
+                ? GameRoot.Instance.Registry.Get<DirtyTracker>("DirtyTracker")
+                : null;
             tracker?.UntrackComponent(component);
 
             // Snapshot values before detach: the component may clear them.
